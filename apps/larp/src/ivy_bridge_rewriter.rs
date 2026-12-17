@@ -295,7 +295,7 @@ pub(crate) unsafe fn rewrite_sections(
             }
 
             // Short (< 5 byte) instruction: try forward fusion with insns[i + 1].
-            if false && can_translate(ins)
+            if can_translate(ins)
                 && let Some(next_ins) = insns.get(i + 1)
                 && !consumed[i + 1]
                 && !next_ins.is_invalid()
@@ -345,7 +345,7 @@ pub(crate) unsafe fn rewrite_sections(
             }
 
             // Try backward fusion with `insns[i - 1]`.
-            if false && can_translate(ins) && i > 0 && !branch_targets.contains(&ins.ip()) {
+            if can_translate(ins) && i > 0 && !branch_targets.contains(&ins.ip()) {
                 let prev_ins = &insns[i - 1];
                 if !consumed[i - 1]
                     && !prev_ins.is_invalid()
