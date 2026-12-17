@@ -1,5 +1,7 @@
 name: AURA Sandy Bridge build
 
+# Compile/test the translator integration only. Never rename, stage, or overwrite aura.exe.
+
 on:
   push:
     branches:
