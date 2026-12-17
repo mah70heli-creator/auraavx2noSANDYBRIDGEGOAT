@@ -10,6 +10,7 @@ use iced_x86::{
 use larp_loader::{CodeSlab, LoadedImage, patch_code, register_ud2_traps};
 use larp_pe::ImageInfo;
 use std::collections::{BTreeMap, HashSet};
+use std::sync::{Mutex, OnceLock};
 
 // Declare before every helper that emits translated instructions.
 macro_rules! emit {
@@ -605,9 +606,11 @@ pub(crate) unsafe fn rewrite_sections(
         all_sec_patches.push((sec_va, sec_len, patches));
     }
 
-    let (slabs_used, slab_bytes_used) = slabs.seal_all()?;
+    let (slabs_used, slab_bytes_used, live_slabs) = slabs.seal_all()?;
     stats.slabs_allocated = slabs_used;
     stats.slab_bytes_used = slab_bytes_used;
+    // Keep every executable slab mapped for the lifetime of patched code.
+    retain_code_slabs(live_slabs);
 
     if !trap_entries.is_empty() {
         register_ud2_traps(trap_entries);
@@ -723,6 +726,18 @@ unsafe fn collect_pe_code_targets(base: usize, info: &ImageInfo) -> HashSet<u64>
     targets
 }
 
+// The executable trampolines remain live for as long as patched title code
+// can branch to them. CodeSlab::Drop calls VirtualFree, so ownership must be
+// kept beyond rewrite_sections() rather than ending after seal_all().
+static LIVE_CODE_SLABS: OnceLock<Mutex<Vec<CodeSlab>>> = OnceLock::new();
+
+fn retain_code_slabs(slabs: Vec<CodeSlab>) {
+    let live = LIVE_CODE_SLABS.get_or_init(|| Mutex::new(Vec::new()));
+    live.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .extend(slabs);
+}
+
 struct SlabPool {
     base: usize,
     image_span: usize,
@@ -761,14 +776,18 @@ impl SlabPool {
         Ok(start_rip)
     }
 
-    fn seal_all(self) -> Result<(usize, usize)> {
+    fn seal_all(self) -> Result<(usize, usize, Vec<CodeSlab>)> {
         let count = self.slabs.len();
         let mut total_used = 0usize;
+        let mut live_slabs = Vec::with_capacity(count);
         for (slab, used) in self.slabs {
             total_used += used;
             slab.seal(used)?;
+            // Moving the slab into the return value prevents Drop from
+            // VirtualFree'ing executable trampoline memory after sealing.
+            live_slabs.push(slab);
         }
-        Ok((count, total_used))
+        Ok((count, total_used, live_slabs))
     }
 }
 
