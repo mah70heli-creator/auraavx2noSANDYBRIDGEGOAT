@@ -1661,17 +1661,11 @@ fn encode_raw_into(buf: &mut Vec<u8>, cur_rip: &mut u64, ins: &Instruction) -> R
 /// original instructions.
 fn encode_into(buf: &mut Vec<u8>, cur_rip: &mut u64, ins: &Instruction) -> Result<()> {
     if ins.is_ip_rel_memory_operand() {
-        // Decoded instructions retain their original non-zero IP and store a
-        // signed displacement; synthesized MemoryOperand(RIP, ..., target)
-        // instructions use IP=0 and store the absolute target in the field.
-        // Handle BOTH forms here. Several fast/in-place AVX rewrites preserve
-        // the source IP, so checking only ip()==0 leaves a far-trampoline path
-        // able to reach Encoder::encode() with an impossible rel32.
-        let target = if ins.ip() == 0 {
-            ins.memory_displacement64()
-        } else {
-            ins.ip_rel_memory_address()
-        };
+        // iced-x86 stores the absolute target address in the displacement
+        // field for ALL RIP-relative instructions (decoded and synthesized).
+        // The original instruction IP is not needed to recover this target.
+        // Handle every RIP-relative instruction here, regardless of IP value.
+        let target = ins.ip_rel_memory_address();
 
         // Probe instruction length with a reachable target, never with the
         // original far displacement. RIP-relative memory always uses disp32.
@@ -1693,11 +1687,10 @@ fn encode_into(buf: &mut Vec<u8>, cur_rip: &mut u64, ins: &Instruction) -> Resul
             .context("RIP-relative next IP overflow")?;
         let delta = target as i128 - next_ip as i128;
 
-        if let Ok(disp) = i32::try_from(delta) {
-            let mut fixed = *ins;
-            fixed.set_memory_displacement64(disp as u32 as u64);
-            fixed.set_memory_displ_size(4);
-            return encode_raw_into(buf, cur_rip, &fixed);
+        if i32::try_from(delta).is_ok() {
+            // Encoder expects the absolute target address in the instruction,
+            // not the computed rel32. It calculates the new disp32 from cur_rip.
+            return encode_raw_into(buf, cur_rip, ins);
         }
 
         // Out of rel32 reach: preserve a scratch GPR and convert RIP-relative
@@ -4794,11 +4787,12 @@ mod synthetic_rip_operand_tests {
     #[test]
     fn near_relocated_decoded_rip_operand_keeps_original_target() {
         let source_ip = 0x0000_0000_FA00_0000u64;
+        let target = source_ip + 0x0200_0000;
         let operand = MemoryOperand::new(
             Register::RIP,
             Register::None,
             1,
-            0x0100_0000i64,
+            target as i64,
             4,
             false,
             Register::None,
@@ -4811,7 +4805,6 @@ mod synthetic_rip_operand_tests {
         )
         .expect("construct decoded-style VORPS");
         ins.set_ip(source_ip);
-        let target = ins.ip_rel_memory_address();
 
         let trampoline_ip = source_ip + 0x0010_0000;
         let mut bytes = Vec::new();
