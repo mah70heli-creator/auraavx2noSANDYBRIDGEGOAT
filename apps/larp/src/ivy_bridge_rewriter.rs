@@ -1847,35 +1847,12 @@ fn mem_from_ins(ins: &Instruction, extra_disp: i64, sp_off: i64) -> Result<Memor
 }
 
 fn emit_relocated_ins(buf: &mut Vec<u8>, cur_rip: &mut u64, ins: &Instruction, sp_off: i64) -> Result<()> {
-    // Preserve the original effective address when moving RIP-relative code.
-    // Do not probe-encode with the old disp32: it may already be out of range
-    // from the trampoline (and Encoder will fail before we can adjust it).
+    // All RIP-relative relocation now goes through encode_into(), which
+    // computes the original effective address and either emits a new rel32
+    // displacement or materializes the address in a preserved scratch GPR.
+    // Keeping relocation in one place avoids double-adjusting a decoded
+    // instruction whose IP still refers to its source location.
     let mut copy = *ins;
-    if ins.is_ip_rel_memory_operand() {
-        let target = ins.ip_rel_memory_address();
-        let next_rip = cur_rip.checked_add(ins.len() as u64).context("RIP-relative next IP overflow")?;
-        let delta = target as i128 - next_rip as i128;
-        if let Ok(disp) = i32::try_from(delta) {
-            copy.set_memory_displacement64(disp as u32 as u64);
-            copy.set_memory_displ_size(4);
-            return encode_into(buf, cur_rip, &copy);
-        }
-
-        // A relocated RIP-relative operand may be beyond +/-2 GiB. Use a
-        // caller-preserved scratch GPR as an absolute base instead. The
-        // instruction's explicit GPR operands are excluded from selection.
-        let scratch = pick_gpr(&ins_forbidden_regs(ins));
-        emit!(buf, cur_rip, Code::Push_r64, scratch);
-        emit!(buf, cur_rip, Code::Mov_r64_imm64, scratch, target);
-        copy.set_memory_base(scratch);
-        copy.set_memory_index(Register::None);
-        copy.set_memory_index_scale(1);
-        copy.set_memory_displacement64(0);
-        copy.set_memory_displ_size(0);
-        encode_into(buf, cur_rip, &copy)?;
-        emit!(buf, cur_rip, Code::Pop_r64, scratch);
-        return Ok(());
-    }
     if ins.memory_base() == Register::RSP && sp_off != 0 {
         let m = mem_from_ins(ins, 0, sp_off)?;
         copy.set_memory_displacement64(m.displacement as u64);
@@ -4813,6 +4790,42 @@ mod tests {
 #[cfg(test)]
 mod synthetic_rip_operand_tests {
     use super::*;
+
+    #[test]
+    fn near_relocated_decoded_rip_operand_keeps_original_target() {
+        let source_ip = 0x0000_0000_FA00_0000u64;
+        let operand = MemoryOperand::new(
+            Register::RIP,
+            Register::None,
+            1,
+            0x0100_0000i64,
+            4,
+            false,
+            Register::None,
+        );
+        let mut ins = Instruction::with3(
+            Code::VEX_Vorps_ymm_ymm_ymmm256,
+            Register::YMM1,
+            Register::YMM2,
+            operand,
+        )
+        .expect("construct decoded-style VORPS");
+        ins.set_ip(source_ip);
+        let target = ins.ip_rel_memory_address();
+
+        let trampoline_ip = source_ip + 0x0010_0000;
+        let mut bytes = Vec::new();
+        let mut rip = trampoline_ip;
+        emit_relocated_ins(&mut bytes, &mut rip, &ins, 0)
+            .expect("relocate near RIP operand");
+
+        let mut decoder = Decoder::with_ip(64, &bytes, trampoline_ip, DecoderOptions::NONE);
+        let relocated = decoder.decode();
+        assert_eq!(relocated.code(), Code::VEX_Vorps_ymm_ymm_ymmm256);
+        assert!(relocated.is_ip_rel_memory_operand());
+        assert_eq!(relocated.ip_rel_memory_address(), target);
+        assert!(!decoder.can_decode());
+    }
 
     #[test]
     fn far_relocated_decoded_rip_operand_uses_preserved_gpr() {
