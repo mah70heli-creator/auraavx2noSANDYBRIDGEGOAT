@@ -1638,7 +1638,8 @@ fn find_cc_cave(
 // Low-level emission & relocation helpers
 // ---------------------------------------------------------------------------
 
-fn encode_into(buf: &mut Vec<u8>, cur_rip: &mut u64, ins: &Instruction) -> Result<()> {
+/// Encodes one instruction without interpreting synthetic RIP-relative operands.
+fn encode_raw_into(buf: &mut Vec<u8>, cur_rip: &mut u64, ins: &Instruction) -> Result<()> {
     let mut enc = Encoder::new(64);
     let len = enc
         .encode(ins, *cur_rip)
@@ -1648,6 +1649,61 @@ fn encode_into(buf: &mut Vec<u8>, cur_rip: &mut u64, ins: &Instruction) -> Resul
     buf.extend_from_slice(&bytes);
     *cur_rip += len as u64;
     Ok(())
+}
+
+/// Encodes an instruction emitted by the translator.
+///
+/// `mem_from_ins()` represents an original RIP-relative effective address as
+/// `[rip + absolute_target]`. Those synthetic instructions have IP == 0, so
+/// convert that absolute target to a displacement for this trampoline here.
+/// If the target is outside rel32 reach, materialize it in a preserved GPR;
+/// this is required for translated AVX2/FMA instructions as well as relocated
+/// original instructions.
+fn encode_into(buf: &mut Vec<u8>, cur_rip: &mut u64, ins: &Instruction) -> Result<()> {
+    if ins.ip() == 0 && ins.is_ip_rel_memory_operand() {
+        let target = ins.memory_displacement64();
+
+        // Probe with a zero disp32. RIP-relative memory operands always carry
+        // a four-byte displacement, so this gives the final instruction size.
+        let mut probe_ins = *ins;
+        probe_ins.set_memory_displacement64(0);
+        probe_ins.set_memory_displ_size(4);
+        let mut probe = Encoder::new(64);
+        let probe_len = probe
+            .encode(&probe_ins, *cur_rip)
+            .map_err(|e| anyhow::anyhow!(
+                "probe synthetic RIP-relative {:?} at {cur_rip:#x}: {e:?}",
+                ins.code()
+            ))?;
+        let next_ip = cur_rip
+            .checked_add(probe_len as u64)
+            .context("synthetic RIP-relative next IP overflow")?;
+        let delta = target as i128 - next_ip as i128;
+
+        if let Ok(disp) = i32::try_from(delta) {
+            let mut fixed = *ins;
+            fixed.set_memory_displacement64(disp as u32 as u64);
+            fixed.set_memory_displ_size(4);
+            return encode_raw_into(buf, cur_rip, &fixed);
+        }
+
+        // The trampoline can be more than +/-2 GiB from the original image.
+        // Save a non-operand GPR, load the full target, use [scratch], restore.
+        let scratch = pick_gpr(&ins_forbidden_regs(ins));
+        emit!(buf, cur_rip, Code::Push_r64, scratch);
+        emit!(buf, cur_rip, Code::Mov_r64_imm64, scratch, target);
+        let mut absolute = *ins;
+        absolute.set_memory_base(scratch);
+        absolute.set_memory_index(Register::None);
+        absolute.set_memory_index_scale(1);
+        absolute.set_memory_displacement64(0);
+        absolute.set_memory_displ_size(0);
+        encode_raw_into(buf, cur_rip, &absolute)?;
+        emit!(buf, cur_rip, Code::Pop_r64, scratch);
+        return Ok(());
+    }
+
+    encode_raw_into(buf, cur_rip, ins)
 }
 
 fn emit0(buf: &mut Vec<u8>, cur_rip: &mut u64, code: Code) -> Result<()> {
@@ -4737,4 +4793,49 @@ mod tests {
 }
 
 
+/// Regression: translated AVX instructions can contain an absolute RIP target
+/// that is not reachable from the separately allocated trampoline slab.
+#[cfg(test)]
+mod synthetic_rip_operand_tests {
+    use super::*;
 
+    #[test]
+    fn far_synthetic_rip_operand_uses_preserved_gpr() {
+        let target = 0x0000_0000_FAE7_BBE3u64;
+        let operand = MemoryOperand::new(
+            Register::RIP,
+            Register::None,
+            1,
+            target as i64,
+            4,
+            false,
+            Register::None,
+        );
+        let ins = Instruction::with3(
+            Code::VEX_Vorps_ymm_ymm_ymmm256,
+            Register::YMM1,
+            Register::YMM2,
+            operand,
+        )
+        .expect("construct VORPS");
+        assert_eq!(ins.ip(), 0, "synthetic instructions use IP zero");
+
+        let mut bytes = Vec::new();
+        let mut rip = 0x0000_7FF8_4EB8_7BB5u64;
+        encode_into(&mut bytes, &mut rip, &ins).expect("encode far RIP operand");
+
+        let mut decoder = Decoder::with_ip(64, &bytes, 0x0000_7FF8_4EB8_7BB5, DecoderOptions::NONE);
+        let push = decoder.decode();
+        let mov = decoder.decode();
+        let vorps = decoder.decode();
+        let pop = decoder.decode();
+
+        assert_eq!(push.mnemonic(), Mnemonic::Push);
+        assert_eq!(mov.mnemonic(), Mnemonic::Mov);
+        assert_eq!(vorps.code(), Code::VEX_Vorps_ymm_ymm_ymmm256);
+        assert_ne!(vorps.memory_base(), Register::RIP);
+        assert_eq!(vorps.memory_displacement64(), 0);
+        assert_eq!(pop.mnemonic(), Mnemonic::Pop);
+        assert!(!decoder.can_decode());
+    }
+}
