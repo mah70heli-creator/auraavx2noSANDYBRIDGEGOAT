@@ -1663,10 +1663,17 @@ fn encode_into(buf: &mut Vec<u8>, cur_rip: &mut u64, ins: &Instruction) -> Resul
     if ins.ip() == 0 && ins.is_ip_rel_memory_operand() {
         let target = ins.memory_displacement64();
 
-        // Probe with a zero disp32. RIP-relative memory operands always carry
-        // a four-byte displacement, so this gives the final instruction size.
+        // For RIP-relative operands iced-x86 stores the absolute target address
+        // in memory_displacement64(), not a signed disp32. Probe using a nearby
+        // valid absolute address so the encoder can tell us the instruction
+        // length; probing with zero makes it try to reach address 0 and fail.
+        // RIP-relative addressing always encodes a disp32, so the chosen nearby
+        // address does not change the instruction length.
         let mut probe_ins = *ins;
-        probe_ins.set_memory_displacement64(0);
+        let probe_target = cur_rip
+            .checked_add(0x1000)
+            .context("synthetic RIP-relative probe target overflow")?;
+        probe_ins.set_memory_displacement64(probe_target);
         probe_ins.set_memory_displ_size(4);
         let mut probe = Encoder::new(64);
         let probe_len = probe
@@ -1680,11 +1687,10 @@ fn encode_into(buf: &mut Vec<u8>, cur_rip: &mut u64, ins: &Instruction) -> Resul
             .context("synthetic RIP-relative next IP overflow")?;
         let delta = target as i128 - next_ip as i128;
 
-        if let Ok(disp) = i32::try_from(delta) {
-            let mut fixed = *ins;
-            fixed.set_memory_displacement64(disp as u32 as u64);
-            fixed.set_memory_displ_size(4);
-            return encode_raw_into(buf, cur_rip, &fixed);
+        if i32::try_from(delta).is_ok() {
+            // The original instruction already stores the absolute target
+            // expected by iced-x86; keep it unchanged when it is in range.
+            return encode_raw_into(buf, cur_rip, ins);
         }
 
         // The trampoline can be more than +/-2 GiB from the original image.
