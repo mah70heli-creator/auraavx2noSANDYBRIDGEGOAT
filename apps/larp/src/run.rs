@@ -267,6 +267,14 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    // Translate title and statically loaded title DLLs for Sandy/Ivy Bridge before any title code runs.
+    // SAFETY: all images are mapped and the title has not started executing.
+    unsafe {
+        crate::ivy_bridge::install_image(&exe_name, &image)?;
+        for (name, dll) in &dlls {
+            crate::ivy_bridge::install_image(name, dll)?;
+        }
+    }
     // Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mousehook::install(image.base()) };
