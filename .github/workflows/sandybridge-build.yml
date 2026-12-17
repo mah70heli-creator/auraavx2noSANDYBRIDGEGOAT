@@ -33,15 +33,3 @@ jobs:
         env:
           RUSTFLAGS: "-C target-cpu=sandybridge"
         run: cargo test --locked --workspace --target x86_64-pc-windows-msvc
-      - name: Stage executable
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target/x86_64-pc-windows-msvc/release/aura.exe dist/aura.exe
-          Get-FileHash dist/aura.exe -Algorithm SHA256
-      - uses: actions/upload-artifact@v4
-        with:
-          name: aura-sandybridge-win64
-          path: dist/aura.exe
-          if-no-files-found: error
-          retention-days: 14
