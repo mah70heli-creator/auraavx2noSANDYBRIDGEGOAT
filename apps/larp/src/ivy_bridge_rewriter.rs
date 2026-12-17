@@ -295,7 +295,7 @@ pub(crate) unsafe fn rewrite_sections(
             }
 
             // Short (< 5 byte) instruction: try forward fusion with insns[i + 1].
-            if can_translate(ins)
+            if false && can_translate(ins)
                 && let Some(next_ins) = insns.get(i + 1)
                 && !consumed[i + 1]
                 && !next_ins.is_invalid()
@@ -345,7 +345,7 @@ pub(crate) unsafe fn rewrite_sections(
             }
 
             // Try backward fusion with `insns[i - 1]`.
-            if can_translate(ins) && i > 0 && !branch_targets.contains(&ins.ip()) {
+            if false && can_translate(ins) && i > 0 && !branch_targets.contains(&ins.ip()) {
                 let prev_ins = &insns[i - 1];
                 if !consumed[i - 1]
                     && !prev_ins.is_invalid()
@@ -891,8 +891,10 @@ fn coalesce_trampoline_tail(
     chain: &mut Vec<Instruction>,
     total_unsup: &mut usize,
 ) -> usize {
-    const MAX_BRIDGE: usize = 3;
-    const MAX_CHAIN_INSNS: usize = 24;
+    // Conservative mode: don't merge unrelated instructions into a single relocated block.
+    // This reduces the chance of stale branch/RIP-relative behavior around rewritten code.
+    const MAX_BRIDGE: usize = 0;
+    const MAX_CHAIN_INSNS: usize = 1;
 
     let mut end_idx = start_end_idx;
     let mut pending: Vec<(usize, Instruction, bool)> = Vec::with_capacity(MAX_BRIDGE);
