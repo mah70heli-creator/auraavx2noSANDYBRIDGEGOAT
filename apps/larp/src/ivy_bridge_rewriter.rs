@@ -4829,7 +4829,7 @@ mod synthetic_rip_operand_tests {
             Register::RIP,
             Register::None,
             1,
-            0x0100_0000i64,
+            0xFAE7_BBFEu64 as i64,
             4,
             false,
             Register::None,
