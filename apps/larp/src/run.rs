@@ -51,6 +51,9 @@ pub fn run(
     larp_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
     // Keep an owner in this scope until the watchdog guard has joined its worker.
     let image = Arc::new(larp_loader::load(&prepared, &images)?);
+    // Rewrite unsupported Zen 2 instructions before imports, hooks, TLS or title code can execute.
+    // SAFETY: the image is freshly mapped and no title thread has started.
+    unsafe { crate::ivy_bridge::install_image(exe.file_name().unwrap_or_default().to_string_lossy().as_ref(), &image)? };
     // The title's watchdog is fed while a draw or dispatch waits for its
     // pipeline (`larp_gpu::pipeline`, "wait for every pipeline").
     if let Some(heartbeat) = larp_loader::watchdog_heartbeat(image.base(), &original_hash) {
@@ -101,6 +104,8 @@ pub fn run(
     larp_hle::cardmem::ask(card_budget.map(|mb| mb << 20));
     let dlls = larp_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
+        // SAFETY: newly mapped DLL; imports are unbound and its entry point has not run.
+        unsafe { crate::ivy_bridge::install_image(name, dll)? };
         println!("title dll      {name} at {:#x}", dll.base());
         larp_hle::runtime::set_image_path(dll.base(), &title_dir.join(name));
     }
