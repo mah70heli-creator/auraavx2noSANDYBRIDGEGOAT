@@ -591,6 +591,11 @@ impl LateDlls {
                     &self.cache_dir,
                     &wanted,
                 )?;
+                // Rewrite unsupported instructions in DLLs loaded later by the title, too.
+                // SAFETY: these images are mapped and their DllMain has not run yet.
+                for (name, dll) in &new {
+                    unsafe { crate::ivy_bridge::install_image(name, dll)?; }
+                }
                 let hle = larp_hle::HleResolver::new(self.host.clone());
                 let old = larp_loader::WithTitleDlls {
                     inner: &hle,
