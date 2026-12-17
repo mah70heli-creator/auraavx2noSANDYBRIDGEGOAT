@@ -1776,22 +1776,34 @@ fn mem_from_ins(ins: &Instruction, extra_disp: i64, sp_off: i64) -> Result<Memor
 }
 
 fn emit_relocated_ins(buf: &mut Vec<u8>, cur_rip: &mut u64, ins: &Instruction, sp_off: i64) -> Result<()> {
-    // Relocated instructions must retain their original effective address.
-    // RIP-relative operands encode a displacement from the NEW instruction
-    // address, so blindly re-encoding the original instruction points at the
-    // wrong data/code location after moving it into a trampoline.
+    // Preserve the original effective address when moving RIP-relative code.
+    // Do not probe-encode with the old disp32: it may already be out of range
+    // from the trampoline (and Encoder will fail before we can adjust it).
     let mut copy = *ins;
     if ins.is_ip_rel_memory_operand() {
         let target = ins.ip_rel_memory_address();
-        let mut probe = Encoder::new(64);
-        let len = probe.encode(&copy, *cur_rip)
-            .map_err(|e| anyhow::anyhow!("encode RIP-relative {:?}: {e:?}", ins.code()))?;
-        let next_rip = cur_rip.checked_add(len as u64).context("RIP-relative next IP overflow")?;
-        let disp = i32::try_from(target as i64 - next_rip as i64)
-            .with_context(|| format!("RIP-relative target {target:#x} out of range from {next_rip:#x}"))?;
-        copy.set_memory_displacement64(disp as u32 as u64);
-        copy.set_memory_displ_size(4);
-        return encode_into(buf, cur_rip, &copy);
+        let next_rip = cur_rip.checked_add(ins.len() as u64).context("RIP-relative next IP overflow")?;
+        let delta = target as i128 - next_rip as i128;
+        if let Ok(disp) = i32::try_from(delta) {
+            copy.set_memory_displacement64(disp as u32 as u64);
+            copy.set_memory_displ_size(4);
+            return encode_into(buf, cur_rip, &copy);
+        }
+
+        // A relocated RIP-relative operand may be beyond +/-2 GiB. Use a
+        // caller-preserved scratch GPR as an absolute base instead. The
+        // instruction's explicit GPR operands are excluded from selection.
+        let scratch = pick_gpr(&ins_forbidden_regs(ins));
+        emit!(buf, cur_rip, Code::Push_r64, scratch);
+        emit!(buf, cur_rip, Code::Mov_r64_imm64, scratch, target);
+        copy.set_memory_base(scratch);
+        copy.set_memory_index(Register::None);
+        copy.set_memory_index_scale(1);
+        copy.set_memory_displacement64(0);
+        copy.set_memory_displ_size(0);
+        encode_into(buf, cur_rip, &copy)?;
+        emit!(buf, cur_rip, Code::Pop_r64, scratch);
+        return Ok(());
     }
     if ins.memory_base() == Register::RSP && sp_off != 0 {
         let m = mem_from_ins(ins, 0, sp_off)?;
