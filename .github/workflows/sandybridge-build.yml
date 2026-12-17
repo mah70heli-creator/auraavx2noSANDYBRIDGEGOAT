@@ -1,0 +1,47 @@
+name: AURA Sandy Bridge build
+
+on:
+  push:
+    branches:
+      - feature/sandy-bridge-instruction-translation
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-2025
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: feature/sandy-bridge-instruction-translation
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify toolchain
+        run: |
+          rustc --version
+          cargo --version
+      - name: Build AURA release for Sandy Bridge baseline
+        env:
+          RUSTFLAGS: "-C target-cpu=sandybridge"
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc -p larp
+      - name: Run workspace tests
+        env:
+          RUSTFLAGS: "-C target-cpu=sandybridge"
+        run: cargo test --locked --workspace --target x86_64-pc-windows-msvc
+      - name: Stage executable
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/aura.exe dist/aura.exe
+          Get-FileHash dist/aura.exe -Algorithm SHA256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aura-sandybridge-win64
+          path: dist/aura.exe
+          if-no-files-found: error
+          retention-days: 14
