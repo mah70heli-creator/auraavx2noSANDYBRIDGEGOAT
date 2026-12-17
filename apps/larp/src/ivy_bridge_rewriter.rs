@@ -1660,41 +1660,50 @@ fn encode_raw_into(buf: &mut Vec<u8>, cur_rip: &mut u64, ins: &Instruction) -> R
 /// this is required for translated AVX2/FMA instructions as well as relocated
 /// original instructions.
 fn encode_into(buf: &mut Vec<u8>, cur_rip: &mut u64, ins: &Instruction) -> Result<()> {
-    if ins.ip() == 0 && ins.is_ip_rel_memory_operand() {
-        let target = ins.memory_displacement64();
+    if ins.is_ip_rel_memory_operand() {
+        // Decoded instructions retain their original non-zero IP and store a
+        // signed displacement; synthesized MemoryOperand(RIP, ..., target)
+        // instructions use IP=0 and store the absolute target in the field.
+        // Handle BOTH forms here. Several fast/in-place AVX rewrites preserve
+        // the source IP, so checking only ip()==0 leaves a far-trampoline path
+        // able to reach Encoder::encode() with an impossible rel32.
+        let target = if ins.ip() == 0 {
+            ins.memory_displacement64()
+        } else {
+            ins.ip_rel_memory_address()
+        };
 
-        // For RIP-relative operands iced-x86 stores the absolute target address
-        // in memory_displacement64(), not a signed disp32. Probe using a nearby
-        // valid absolute address so the encoder can tell us the instruction
-        // length; probing with zero makes it try to reach address 0 and fail.
-        // RIP-relative addressing always encodes a disp32, so the chosen nearby
-        // address does not change the instruction length.
+        // Probe instruction length with a reachable target, never with the
+        // original far displacement. RIP-relative memory always uses disp32.
         let mut probe_ins = *ins;
         let probe_target = cur_rip
             .checked_add(0x1000)
-            .context("synthetic RIP-relative probe target overflow")?;
+            .context("RIP-relative probe target overflow")?;
         probe_ins.set_memory_displacement64(probe_target);
         probe_ins.set_memory_displ_size(4);
         let mut probe = Encoder::new(64);
         let probe_len = probe
             .encode(&probe_ins, *cur_rip)
             .map_err(|e| anyhow::anyhow!(
-                "probe synthetic RIP-relative {:?} at {cur_rip:#x}: {e:?}",
+                "probe RIP-relative {:?} at {cur_rip:#x}: {e:?}",
                 ins.code()
             ))?;
         let next_ip = cur_rip
             .checked_add(probe_len as u64)
-            .context("synthetic RIP-relative next IP overflow")?;
+            .context("RIP-relative next IP overflow")?;
         let delta = target as i128 - next_ip as i128;
 
-        if i32::try_from(delta).is_ok() {
-            // The original instruction already stores the absolute target
-            // expected by iced-x86; keep it unchanged when it is in range.
-            return encode_raw_into(buf, cur_rip, ins);
+        if let Ok(disp) = i32::try_from(delta) {
+            let mut fixed = *ins;
+            fixed.set_memory_displacement64(disp as u32 as u64);
+            fixed.set_memory_displ_size(4);
+            return encode_raw_into(buf, cur_rip, &fixed);
         }
 
-        // The trampoline can be more than +/-2 GiB from the original image.
-        // Save a non-operand GPR, load the full target, use [scratch], restore.
+        // Out of rel32 reach: preserve a scratch GPR and convert RIP-relative
+        // addressing to [scratch+0]. This also covers non-synthetic decoded
+        // instructions that arrive here without going through the relocation
+        // helper first.
         let scratch = pick_gpr(&ins_forbidden_regs(ins));
         emit!(buf, cur_rip, Code::Push_r64, scratch);
         emit!(buf, cur_rip, Code::Mov_r64_imm64, scratch, target);
@@ -4804,6 +4813,52 @@ mod tests {
 #[cfg(test)]
 mod synthetic_rip_operand_tests {
     use super::*;
+
+    #[test]
+    fn far_relocated_decoded_rip_operand_uses_preserved_gpr() {
+        // Model a decoded AVX1 in-place replacement that still carries its
+        // original instruction IP, then emit it at a far-away trampoline.
+        let source_ip = 0x0000_0000_FA00_0000u64;
+        let operand = MemoryOperand::new(
+            Register::RIP,
+            Register::None,
+            1,
+            0x0100_0000i64,
+            4,
+            false,
+            Register::None,
+        );
+        let mut ins = Instruction::with3(
+            Code::VEX_Vorps_ymm_ymm_ymmm256,
+            Register::YMM1,
+            Register::YMM2,
+            operand,
+        )
+        .expect("construct decoded-style VORPS");
+        ins.set_ip(source_ip);
+        assert_ne!(ins.ip(), 0);
+        assert!(ins.is_ip_rel_memory_operand());
+        let target = ins.ip_rel_memory_address();
+
+        let mut bytes = Vec::new();
+        let mut rip = 0x0000_7FF8_4EB8_7BB5u64;
+        encode_into(&mut bytes, &mut rip, &ins).expect("encode far decoded RIP operand");
+
+        let mut decoder = Decoder::with_ip(64, &bytes, 0x0000_7FF8_4EB8_7BB5, DecoderOptions::NONE);
+        let push = decoder.decode();
+        let mov = decoder.decode();
+        let vorps = decoder.decode();
+        let pop = decoder.decode();
+
+        assert_eq!(push.mnemonic(), Mnemonic::Push);
+        assert_eq!(mov.mnemonic(), Mnemonic::Mov);
+        assert_eq!(mov.immediate64(), target);
+        assert_eq!(vorps.code(), Code::VEX_Vorps_ymm_ymm_ymmm256);
+        assert_ne!(vorps.memory_base(), Register::RIP);
+        assert_eq!(vorps.memory_displacement64(), 0);
+        assert_eq!(pop.mnemonic(), Mnemonic::Pop);
+        assert!(!decoder.can_decode());
+    }
 
     #[test]
     fn far_synthetic_rip_operand_uses_preserved_gpr() {
