@@ -7,10 +7,6 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-[[bin]]
-name = "aura"
-path = "src/main.rs"
-
 [dependencies]
 larp-core.workspace = true
 larp-pe.workspace = true
