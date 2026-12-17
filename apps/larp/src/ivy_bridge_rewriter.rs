@@ -2388,6 +2388,18 @@ fn emit_fma(buf: &mut Vec<u8>, cur_rip: &mut u64, ins: &Instruction) -> Result<(
         || (op == FmaOp::Fnmadd && op_is_mem(c_op));
     let t2_y = if need_t2 { Some(pick_ymm(&forbidden)) } else { None };
 
+    // RIP-relative AVX2 memory operands may be out of rel32 reach from
+    // the translator's far-away trampoline. Materialize the original target
+    // in a preserved scratch GPR and use base+offset for the two 128-bit lanes.
+    let rip_mem_base = if op2_mem && ins.is_ip_rel_memory_operand() {
+        let mut gpr_forbidden = ins_forbidden_regs(ins);
+        let scratch = pick_gpr(&gpr_forbidden);
+        emit!(buf, cur_rip, Code::Push_r64, scratch);
+        emit!(buf, cur_rip, Code::Mov_r64_imm64, scratch, ins.ip_rel_memory_address());
+        Some(scratch)
+    } else {
+        None
+    };
     let frame = if t2_y.is_some() { 64i64 } else { 32i64 };
     emit_lea_rsp(buf, cur_rip, -frame)?;
     emit!(buf, cur_rip, Code::VEX_Vmovups_ymmm256_ymm, mem_base_disp(Register::RSP, 0), t1_y);
@@ -3535,8 +3547,11 @@ fn emit_split_binary(
     };
 
     if op2_mem {
-        let hi = mem_from_ins(ins, 16, frame)?;
-        let lo = mem_from_ins(ins, 0, frame)?;
+        let (hi, lo) = if let Some(base) = rip_mem_base {
+            (mem_base_disp(base, 16), mem_base_disp(base, 0))
+        } else {
+            (mem_from_ins(ins, 16, frame)?, mem_from_ins(ins, 0, frame)?)
+        };
         emit_op(buf, cur_rip, t1_x, t1_x, None, Some(hi))?;
         emit_op(buf, cur_rip, xmm_reg(dst_y), xmm_reg(src1_y), None, Some(lo))?;
     } else if let Some(t2y) = t2_y {
@@ -3556,6 +3571,9 @@ fn emit_split_binary(
     }
     emit!(buf, cur_rip, Code::VEX_Vmovups_ymm_ymmm256, t1_y, mem_base_disp(Register::RSP, 0));
     emit_lea_rsp(buf, cur_rip, frame)?;
+    if let Some(base) = rip_mem_base {
+        emit!(buf, cur_rip, Code::Pop_r64, base);
+    }
     Ok(())
 }
 
