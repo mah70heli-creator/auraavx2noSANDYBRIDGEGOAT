@@ -37,7 +37,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target/x86_64-pc-windows-msvc/release/larp.exe dist/aura.exe
+          Copy-Item target/x86_64-pc-windows-msvc/release/aura.exe dist/aura.exe
           Get-FileHash dist/aura.exe -Algorithm SHA256
       - uses: actions/upload-artifact@v4
         with:
