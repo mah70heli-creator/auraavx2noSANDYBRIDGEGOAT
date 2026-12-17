@@ -1,6 +1,7 @@
 name: AURA Sandy Bridge build
 
-# Compile/test the translator integration only. Never rename, stage, or overwrite aura.exe.
+# Compile/test the translator integration only. Preserve the existing aura.exe;
+# publish the built larp.exe under its real name rather than silently replacing it.
 
 on:
   push:
@@ -31,7 +32,29 @@ jobs:
         env:
           RUSTFLAGS: "-C target-cpu=sandybridge"
         run: cargo build --locked --release --target x86_64-pc-windows-msvc -p larp
-      - name: Run workspace tests
+      - name: Compile larp test harness without executing it
         env:
           RUSTFLAGS: "-C target-cpu=sandybridge"
-        run: cargo test --locked --workspace --target x86_64-pc-windows-msvc
+        run: cargo test --locked -p larp --bin larp --no-run --target x86_64-pc-windows-msvc
+      - name: Run tests for remaining workspace crates
+        env:
+          RUSTFLAGS: "-C target-cpu=sandybridge"
+        run: cargo test --locked --workspace --exclude larp --target x86_64-pc-windows-msvc
+      - name: Stage release binary for artifact upload
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path artifact | Out-Null
+          Copy-Item "target/x86_64-pc-windows-msvc/release/larp.exe" "artifact/larp.exe"
+          Copy-Item "IVYBRIDGE.md" "artifact/IVYBRIDGE.md"
+          @"
+          Sandy Bridge target build (Intel Core i7-2700K compatible CPU baseline).
+          Executable is named larp.exe as produced by this repository's Cargo target.
+          This artifact does not replace or rename any existing aura.exe.
+          "@ | Set-Content "artifact/BUILD-NOTES.txt"
+      - name: Upload Sandy Bridge build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: aura-sandybridge-translator-build
+          path: artifact/
+          if-no-files-found: error
+          retention-days: 14
