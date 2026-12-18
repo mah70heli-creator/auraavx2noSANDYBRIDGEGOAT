@@ -30,7 +30,7 @@
 //! made makes it itself, and a dispatch dropped meanwhile loses what later
 //! passes and frames read ([`Pending::lasting`]).
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -1384,7 +1384,11 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     {
         p.world.store(true, Ordering::Relaxed);
     }
-    queue(&p);
+    let lazy = lazy_pipeline_compilation();
+    let drawn_before = prior_drawn().contains(p.key());
+    if preload_selected(lazy, p.computes(), drawn_before) {
+        queue(&p);
+    }
     // `LARP_QUAD_PREWARM`: a creation before the render phases (the menu's
     // set, the world's load) has its quad mask variant queued with it, so
     // that the hold and the load make both, and keep it (`keeps_quad_variant`,
@@ -1500,35 +1504,46 @@ fn in_world_load(hooked: bool, hold: bool, phases_done: bool, hold_ended_ms: u64
 /// variant is handled by [`ready`], including its usual cache lookup.
 /// `LARP_QUAD_PREWARM=1` ([`quad_prewarm`]) adds the variant of every
 /// pipeline that can take the mask.
+/// LARP_LAZY_PIPELINES=1 skips replay of the full stored pipeline list.
+/// Compute pipelines and graphics pipelines used by a previous draw still
+/// preload; other graphics pipelines are made only when a draw asks.
+fn lazy_pipeline_compilation() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_LAZY_PIPELINES")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+    })
+}
+
+fn prior_drawn() -> &'static HashSet<String> {
+    static DRAWN: OnceLock<HashSet<String>> = OnceLock::new();
+    DRAWN.get_or_init(super::created::drawn)
+}
+
+fn preload_selected(lazy: bool, compute: bool, drawn: bool) -> bool {
+    !lazy || compute || drawn
+}
+
 fn listed() {
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
-        // Before any listed pipeline is queued: those it names are then
-        // passed over undescribed (`Pending::make`).
         super::manifest::load();
         let with_variant = super::created::quads();
-        let [mut queued, mut variants] = [0u64; 2];
-        // What is read here is also what the first save of the list needs
-        // of the files (`super::created::seed`), so that the blobs' writer
-        // does not read and key them again; only when both read whole.
+        let lazy = lazy_pipeline_compilation();
+        let drawn = prior_drawn();
+        let [mut queued, mut skipped, mut variants] = [0u64; 3];
         let read = super::blobs::dir().map(|dir| super::created::read_listed(dir, |pending| {
+            let selected = preload_selected(lazy, pending.computes(), drawn.contains(pending.key()));
+            if !selected {
+                skipped += 1;
+                // Do not retain an unselected Pending in SHARED. It will be
+                // reconstructed from the title's live creation on demand.
+                return Arc::new(pending);
+            }
             let p = shared(pending);
             queue(&p);
             queued += 1;
-            // `LARP_QUAD_PREWARM=1`: also every pipeline that can take the
-            // quad sample mask (the title's dithered fade-in), not only those
-            // an earlier run's draw asked a variant of. An unseen variant is
-            // not ready at its first fade-in draw: since v1.2.1 that draw is
-            // drawn whole with the base pipeline until the workers have made
-            // it (by default), or waits for it to be compiled on the draw
-            // thread, 0.3-1.8 s each (83 of one run's 93 in-play compiles),
-            // with `LARP_QUAD_VARIANT_WAIT=1`. Prewarmed, it is made here and
-            // kept (`keeps_quad_variant`), so it is ready. Guessing is why it
-            // is opt-in: #109 narrowed the startup prewarm to the variants
-            // used before, as guessed ones caused real creations on warm
-            // starts. `takes_quad_mask` keeps the guess to pipelines that can
-            // take the mask at all.
             if let Some(g) = p.graphics.as_deref()
                 && (with_variant.contains(p.key()) || (quad_prewarm() && g.takes_quad_mask()))
             {
@@ -1550,12 +1565,14 @@ fn listed() {
             None => 0,
         };
         tracing::info!(
-            listed = queued + without_shader,
+            lazy,
+            listed = queued + skipped + without_shader,
             queued,
+            skipped_by_lazy_mode = skipped,
             quad_mask_variants = variants,
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
-            "pipelines: those of the title's creations in earlier runs are queued"
+            "pipelines: startup pipeline selection finished"
         );
         LISTED_QUEUED.store(true, Ordering::Relaxed);
     });
