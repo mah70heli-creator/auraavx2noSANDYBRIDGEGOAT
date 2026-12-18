@@ -22,6 +22,10 @@
 //!    on, pass every thread start and end on to the attached images.
 
 mod console_insn;
+mod code_slab;
+pub use code_slab::{CodeSlab, patch_code};
+mod ud2_traps;
+pub use ud2_traps::register_ud2_traps;
 mod crash;
 mod detour;
 mod hooks;

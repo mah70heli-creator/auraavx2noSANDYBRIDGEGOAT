@@ -8,6 +8,10 @@ mod agility;
 mod census;
 mod copyback;
 mod cpu_audit;
+#[cfg(windows)]
+mod ivy_bridge;
+#[cfg(windows)]
+mod ivy_bridge_rewriter;
 mod header;
 mod heap_events;
 mod hooks;
