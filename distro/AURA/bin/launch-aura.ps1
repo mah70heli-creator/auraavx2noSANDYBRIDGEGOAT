@@ -33,7 +33,55 @@ if (Test-Path $ini) {
 if ($opt['frame_rate'] -notin '30', '40', '60') {
     throw "${ini}: frame_rate is 30, 40 or 60, not $($opt['frame_rate'])"
 }
-if ($opt['stream_budget'] -notmatch '^(default|[1-9][0-9]{0,6})
+if ($opt['stream_budget'] -notmatch '^(default|[1-9][0-9]{0,6})$') {
+    throw "${ini}: stream_budget is default or a number of MB (as 2000), not $($opt['stream_budget'])"
+}
+if ($opt['shader_preparation'] -notin 'full', 'balanced', 'fast') {
+    throw "${ini}: shader_preparation must be full, balanced or fast"
+}
+if ($opt['lazy_pipeline_compilation'] -notin 'on', 'off') {
+    throw "${ini}: lazy_pipeline_compilation must be on or off"
+}
+
+# A small launcher menu: the three preparation profiles and the independent
+# lazy compilation switch. The selected values persist in options.ini.
+if ($PipelineOptions) {
+    Write-Host ''
+    Write-Host 'AURA pipeline options'
+    Write-Host '1. Full pipeline mode'
+    Write-Host '2. Balanced pipeline mode'
+    Write-Host '3. Fast pipeline mode'
+    Write-Host ("4. Lazy Pipeline Compilation: " + $opt['lazy_pipeline_compilation'])
+    $choice = Read-Host 'Select 1-4 (Enter cancels)'
+    switch ($choice) {
+        '1' { $opt['shader_preparation'] = 'full' }
+        '2' { $opt['shader_preparation'] = 'balanced' }
+        '3' { $opt['shader_preparation'] = 'fast' }
+        '4' {
+            if ($opt['lazy_pipeline_compilation'] -eq 'on') {
+                $opt['lazy_pipeline_compilation'] = 'off'
+            } else {
+                $opt['lazy_pipeline_compilation'] = 'on'
+            }
+        }
+        '' { exit 0 }
+        default { throw 'Choose 1, 2, 3 or 4.' }
+    }
+    $text = if (Test-Path -LiteralPath $ini) { [IO.File]::ReadAllText($ini) } else { '' }
+    foreach ($key in @('shader_preparation', 'lazy_pipeline_compilation')) {
+        $value = $opt[$key]
+        $pattern = "(?im)^\s*$key\s*=.*$"
+        if ([regex]::IsMatch($text, $pattern)) {
+            $text = [regex]::Replace($text, $pattern, "$key = $value")
+        } else {
+            $text = $text.TrimEnd() + "`r`n$key = $value`r`n"
+        }
+    }
+    [IO.File]::WriteAllText($ini, $text, [Text.UTF8Encoding]::new($false))
+    Write-Host ("Saved: shader_preparation={0}, lazy_pipeline_compilation={1}" -f $opt['shader_preparation'], $opt['lazy_pipeline_compilation'])
+    exit 0
+}
+
 # Only these switches: none taken over from the shell this is started in.
 Get-ChildItem env:LARP_* | ForEach-Object { Remove-Item "env:$($_.Name)" }
 $env:LARP_CACHE_DIR = Join-Path $here 'cache'
