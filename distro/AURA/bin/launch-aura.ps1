@@ -141,8 +141,12 @@ if ($PrepareShaders) {
     $exe = Join-Path $bin 'aura.exe'
     Write-Host ("AURA: preparing shaders in {0} mode" -f $opt['shader_preparation'])
     Write-Host "log: $prepLog"
-    & $exe prepare-shaders $gameDir --prepare-mode $opt['shader_preparation'] 2>&1 | Tee-Object -FilePath $prepLog
-    $prepExit = $LASTEXITCODE
+    # Native stderr from aura.exe can become a terminating PowerShell error when
+    # ErrorActionPreference=Stop. Run through cmd.exe and redirect both streams to log.
+    $prepLine = '"' + $exe + '" prepare-shaders "' + $gameDir + '" --prepare-mode ' + $opt['shader_preparation'] + ' > "' + $prepLog + '" 2>&1'
+    $prepProc = Start-Process -FilePath $env:ComSpec -ArgumentList ('/d /s /c "' + $prepLine + '"') -NoNewWindow -Wait -PassThru
+    $prepExit = $prepProc.ExitCode
+    if (Test-Path -LiteralPath $prepLog) { Get-Content -LiteralPath $prepLog | Write-Host }
     if ($prepExit -ne 0) {
         throw "AURA shader preparation failed with exit code $prepExit. See $prepLog"
     }
