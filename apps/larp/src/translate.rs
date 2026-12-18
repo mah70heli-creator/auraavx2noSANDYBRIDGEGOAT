@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::Result;
@@ -901,92 +901,134 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode) -> Result<()> {
     let mut seen = HashSet::new();
     let mut files = 0usize;
     let mut containers = 0usize;
-    let mut translated = 0usize;
-    let mut checked = 0usize;
-    let mut pipeline_failures = 0usize;
-    let mut unsupported = 0usize;
-    let mut samples = Vec::new();
+    let translated = std::sync::atomic::AtomicUsize::new(0);
+    let checked = std::sync::atomic::AtomicUsize::new(0);
+    let pipeline_failures = std::sync::atomic::AtomicUsize::new(0);
+    let unsupported = std::sync::atomic::AtomicUsize::new(0);
+    let samples = Mutex::new(Vec::new());
 
     println!("shader cache   {}", shader_dir.display());
     println!("prepare mode   {:?}", mode);
     if mode == PrepareMode::Balanced {
         println!("draw history   {} graphics shader hashes", drawn.len());
     }
-    println!("preparing      scanning game files");
+    let logical = std::thread::available_parallelism().map_or(2, |n| n.get());
+    let workers = if mode == PrepareMode::Fast {
+        logical.clamp(1, 16)
+    } else {
+        (logical * 3 / 4).clamp(1, 12)
+    };
+    println!("preparing      scanning game files ({workers} workers)");
 
-    for root in &paths {
-        for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
-            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
-                continue;
-            }
-            let Ok(data) = std::fs::read(entry.path()) else {
-                continue;
-            };
-            files += 1;
-            for source in sources(&data) {
-                let Some(bytes) = source.bytes() else {
-                    continue;
-                };
-                let full_hash = blake3::hash(&bytes);
-                if !seen.insert(full_hash) {
-                    continue;
+    // Bounded admission keeps file discovery from retaining the whole game in RAM.
+    // D3D12's device is free-threaded; each worker shares the one device and PS stub.
+    let (send, receive) = std::sync::mpsc::sync_channel::<Vec<u8>>(workers * 4);
+    let receive = Arc::new(Mutex::new(receive));
+    std::thread::scope(|scope| -> Result<()> {
+        for worker in 0..workers {
+            let receive = Arc::clone(&receive);
+            let host = host.as_ref();
+            let stub_ps = stub_ps.as_ref();
+            let drawn = &drawn;
+            let translated = &translated;
+            let checked = &checked;
+            let pipeline_failures = &pipeline_failures;
+            let unsupported = &unsupported;
+            let samples = &samples;
+            scope.spawn(move || {
+                if larp_tracy::ON {
+                    larp_tracy::thread_name(&format!("larp-prepare-{worker}"));
                 }
-                containers += 1;
-                let hash = full_hash.to_hex()[..16].to_owned();
-                let mut shader = match larp_gpu::shader_cache::warm_container(&bytes) {
-                    Ok(shader) => {
-                        translated += 1;
-                        shader
-                    }
-                    Err(error) => {
-                        if samples.len() < 8 {
-                            samples.push(format!("{hash}: translation: {error}"));
+                loop {
+                    let received = {
+                        let guard = receive.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.recv()
+                    };
+                    let Ok(bytes) = received else { break };
+                    let full_hash = blake3::hash(&bytes);
+                    let hash = full_hash.to_hex()[..16].to_owned();
+                    let mut shader = match larp_gpu::shader_cache::warm_container(&bytes) {
+                        Ok(shader) => shader,
+                        Err(error) => {
+                            let mut samples = samples.lock().unwrap_or_else(|e| e.into_inner());
+                            if samples.len() < 8 {
+                                samples.push(format!("{hash}: translation: {error}"));
+                            }
+                            continue;
                         }
-                        continue;
+                    };
+                    let completed = translated.fetch_add(1, Ordering::Relaxed) + 1;
+                    if completed.is_multiple_of(256) {
+                        println!("prepare progress: {completed} shaders translated");
                     }
-                };
 
-                let should_check = match mode {
-                    PrepareMode::Fast => false,
-                    PrepareMode::Full => true,
-                    PrepareMode::Balanced => shader.stage == HwStage::Cs || drawn.contains(&hash),
-                };
-                if !should_check {
-                    continue;
-                }
-                let Some(device) = host.as_ref() else {
-                    continue;
-                };
-                let stage = shader.stage;
-                if let Some(name) = shader_replace::stage_name(stage) {
-                    let _ = shader_replace::apply(&hash, name, &mut shader);
-                }
-                let result = match stage {
-                    HwStage::Vs => device.pipeline(&shader, stub_ps.as_ref().expect("host has stub PS")).map(drop),
-                    HwStage::Cs => device.compute_pipeline(&shader).map(drop),
-                    HwStage::Ms => device.mesh_pipeline(&shader, stub_ps.as_ref().expect("host has stub PS")).map(drop),
-                    HwStage::Ps => host::stub_vs(&shader)
-                        .and_then(|vs| device.pipeline(&vs, &shader).map(drop)),
-                    _ => {
-                        unsupported += 1;
+                    let should_check = match mode {
+                        PrepareMode::Fast => false,
+                        PrepareMode::Full => true,
+                        PrepareMode::Balanced => shader.stage == HwStage::Cs || drawn.contains(&hash),
+                    };
+                    if !should_check {
                         continue;
                     }
-                };
-                checked += 1;
-                if let Err(error) = result {
-                    pipeline_failures += 1;
-                    if samples.len() < 8 {
-                        samples.push(format!("{hash} {stage:?}: pipeline check: {error}"));
+                    let Some(device) = host else { continue };
+                    let stage = shader.stage;
+                    if let Some(name) = shader_replace::stage_name(stage) {
+                        let _ = shader_replace::apply(&hash, name, &mut shader);
                     }
+                    let result = match stage {
+                        HwStage::Vs => device.pipeline(&shader, stub_ps.as_ref().expect("host has stub PS")).map(drop),
+                        HwStage::Cs => device.compute_pipeline(&shader).map(drop),
+                        HwStage::Ms => device.mesh_pipeline(&shader, stub_ps.as_ref().expect("host has stub PS")).map(drop),
+                        HwStage::Ps => host::stub_vs(&shader)
+                            .and_then(|vs| device.pipeline(&vs, &shader).map(drop)),
+                        _ => {
+                            unsupported.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                    };
+                    checked.fetch_add(1, Ordering::Relaxed);
+                    if let Err(error) = result {
+                        pipeline_failures.fetch_add(1, Ordering::Relaxed);
+                        let mut samples = samples.lock().unwrap_or_else(|e| e.into_inner());
+                        if samples.len() < 8 {
+                            samples.push(format!("{hash} {stage:?}: pipeline check: {error}"));
+                        }
+                    }
+                }
+            });
+        }
+
+        for root in &paths {
+            for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
+                if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
+                    continue;
+                }
+                let Ok(data) = std::fs::read(entry.path()) else {
+                    continue;
+                };
+                files += 1;
+                for source in sources(&data) {
+                    let Some(bytes) = source.bytes() else { continue };
+                    let full_hash = blake3::hash(&bytes);
+                    if !seen.insert(full_hash) {
+                        continue;
+                    }
+                    containers += 1;
+                    send.send(bytes.into_owned())
+                        .map_err(|_| anyhow::anyhow!("shader preparation workers stopped during discovery"))?;
                 }
             }
         }
-    }
+        drop(send);
+        Ok(())
+    })?;
 
     let after = larp_gpu::shader_cache::counts();
-    println!(
-        "prepared       {translated}/{containers} unique shader containers from {files} files"
-    );
+    let translated = translated.load(Ordering::Relaxed);
+    let checked = checked.load(Ordering::Relaxed);
+    let pipeline_failures = pipeline_failures.load(Ordering::Relaxed);
+    let unsupported = unsupported.load(Ordering::Relaxed);
+    println!("prepared       {translated}/{containers} unique shader containers from {files} files");
     println!(
         "shader cache   {} hits, {} new translations",
         after.0.saturating_sub(before.0),
@@ -995,7 +1037,7 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode) -> Result<()> {
     println!(
         "pipeline checks {checked} attempted, {pipeline_failures} rejected, {unsupported} unsupported stages"
     );
-    for sample in samples {
+    for sample in samples.into_inner().unwrap_or_else(|e| e.into_inner()) {
         tracing::warn!("{sample}");
     }
     if containers == 0 {
