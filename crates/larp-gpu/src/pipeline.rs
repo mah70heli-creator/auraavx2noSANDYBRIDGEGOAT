@@ -999,6 +999,12 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
     blobs::use_pipeline_cache(dir);
 }
 
+/// Shader hashes used by graphics pipelines drawn during previous runs.
+/// Balanced preparation includes these alongside all compute shaders.
+pub fn drawn_shaders_to_prepare() -> std::collections::HashSet<String> {
+    created::drawn_shader_hashes()
+}
+
 /// The title's watchdog heartbeat is at `at` (`larp_loader::watchdog_heartbeat`):
 /// while the title's threads wait for pipelines it is fed ([`make`]).
 pub fn feed_watchdog_at(at: usize) {
