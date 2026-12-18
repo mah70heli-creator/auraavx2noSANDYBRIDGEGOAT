@@ -113,6 +113,16 @@ mod rt;
 mod sampler;
 pub mod shader_cache;
 pub mod shader_replace;
+
+/// Initialize the same host device limits used by gameplay before offline shader translation.
+/// This makes the persistent translation cache key match the later title run.
+pub fn prepare_host_for_cache() -> Result<(), String> {
+    if host::host().is_none() {
+        return Err("no compatible D3D12 host device".to_owned());
+    }
+    descriptor::host::probe_view_limit();
+    Ok(())
+}
 pub mod sharpen;
 mod memory;
 mod shadow;
