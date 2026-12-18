@@ -37,7 +37,7 @@ pub fn use_shader_cache(dir: PathBuf) {
 }
 
 /// Shaders found in the cache and translated since the start.
-pub(crate) fn counts() -> (u64, u64) {
+pub fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
@@ -96,6 +96,12 @@ fn build() -> &'static [u8; 32] {
 
 /// The translation of a console shader container, from the cache when
 /// there is one.
+/// Translate a title shader container through the same persistent cache used by gameplay.
+/// The returned DXIL is the base translation; per-title replacement shaders are applied by the caller.
+pub fn warm_container(container: &[u8]) -> Result<HostShader, String> {
+    host_shader(container)
+}
+
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
     translation(container, "shader.dxil", translate)
