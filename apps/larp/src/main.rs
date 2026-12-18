@@ -390,7 +390,7 @@ mod tests {
             ]).unwrap();
             match parsed.command {
                 super::Command::PrepareShaders { prepare_mode, .. } => assert_eq!(prepare_mode, expected),
-                other => panic!("expected PrepareShaders, got {other:?}"),
+                _ => panic!("expected PrepareShaders command"),
             }
         }
     }
