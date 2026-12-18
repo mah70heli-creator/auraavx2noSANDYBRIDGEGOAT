@@ -850,3 +850,156 @@ mod host_max_wave_tests {
         }
     }
 }
+
+/// Offline shader preparation profile used by AURA's launcher.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum PrepareMode {
+    /// Translate every shader and validate an eligible host pipeline for each one.
+    Full,
+    /// Translate every shader, but validate compute and previously drawn graphics shaders.
+    Balanced,
+    /// Translate shaders into the persistent cache without D3D12 pipeline checks.
+    Fast,
+}
+
+/// Prepare shader translations in the same persistent cache used by gameplay.
+/// Pipeline checks use the same selected host device and replacement shader folder.
+pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode) -> Result<()> {
+    let paths = crate::default_paths(paths)?;
+    let cfg = larp_core::Config::load()?;
+    let title_dir = paths
+        .iter()
+        .find(|path| path.is_dir())
+        .cloned()
+        .or_else(|| cfg.game_dir.clone())
+        .or_else(|| paths.first().and_then(|path| path.parent()).map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+    let title = larp_hle::runtime::Title::from_manifest(&manifest);
+    let settings = cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini");
+
+    // Match the cache directories selected by the normal run path.
+    let shader_dir = cfg.cache_subdir("shaders")?;
+    let pipeline_dir = crate::run::pipelines_dir(&cfg, &settings)?;
+    larp_gpu::pipeline::use_pipeline_cache(pipeline_dir);
+    larp_gpu::prepare_host_for_cache().map_err(anyhow::Error::msg)?;
+    larp_gpu::shader_cache::use_shader_cache(shader_dir.clone());
+    shader_replace::open().map_err(anyhow::Error::msg)?;
+
+    let host = if mode == PrepareMode::Fast {
+        None
+    } else {
+        Some(Host::new().map_err(anyhow::Error::msg)?)
+    };
+    let stub_ps = host.as_ref().map(|_| host::stub_ps());
+    let drawn = if mode == PrepareMode::Balanced {
+        larp_gpu::pipeline::drawn_shaders_to_prepare()
+    } else {
+        HashSet::new()
+    };
+    let before = larp_gpu::shader_cache::counts();
+    let mut seen = HashSet::new();
+    let mut files = 0usize;
+    let mut containers = 0usize;
+    let mut translated = 0usize;
+    let mut checked = 0usize;
+    let mut pipeline_failures = 0usize;
+    let mut unsupported = 0usize;
+    let mut samples = Vec::new();
+
+    println!("shader cache   {}", shader_dir.display());
+    println!("prepare mode   {:?}", mode);
+    if mode == PrepareMode::Balanced {
+        println!("draw history   {} graphics shader hashes", drawn.len());
+    }
+    println!("preparing      scanning game files");
+
+    for root in &paths {
+        for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
+            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
+                continue;
+            }
+            let Ok(data) = std::fs::read(entry.path()) else {
+                continue;
+            };
+            files += 1;
+            for source in sources(&data) {
+                let Some(bytes) = source.bytes() else {
+                    continue;
+                };
+                let full_hash = blake3::hash(&bytes);
+                if !seen.insert(full_hash) {
+                    continue;
+                }
+                containers += 1;
+                let hash = full_hash.to_hex()[..16].to_owned();
+                let mut shader = match larp_gpu::shader_cache::warm_container(&bytes) {
+                    Ok(shader) => {
+                        translated += 1;
+                        shader
+                    }
+                    Err(error) => {
+                        if samples.len() < 8 {
+                            samples.push(format!("{hash}: translation: {error}"));
+                        }
+                        continue;
+                    }
+                };
+
+                let should_check = match mode {
+                    PrepareMode::Fast => false,
+                    PrepareMode::Full => true,
+                    PrepareMode::Balanced => shader.stage == HwStage::Cs || drawn.contains(&hash),
+                };
+                if !should_check {
+                    continue;
+                }
+                let Some(device) = host.as_ref() else {
+                    continue;
+                };
+                let stage = shader.stage;
+                if let Some(name) = shader_replace::stage_name(stage) {
+                    let _ = shader_replace::apply(&hash, name, &mut shader);
+                }
+                let result = match stage {
+                    HwStage::Vs => device.pipeline(&shader, stub_ps.as_ref().expect("host has stub PS")).map(drop),
+                    HwStage::Cs => device.compute_pipeline(&shader).map(drop),
+                    HwStage::Ms => device.mesh_pipeline(&shader, stub_ps.as_ref().expect("host has stub PS")).map(drop),
+                    HwStage::Ps => host::stub_vs(&shader)
+                        .and_then(|vs| device.pipeline(&vs, &shader).map(drop)),
+                    _ => {
+                        unsupported += 1;
+                        continue;
+                    }
+                };
+                checked += 1;
+                if let Err(error) = result {
+                    pipeline_failures += 1;
+                    if samples.len() < 8 {
+                        samples.push(format!("{hash} {stage:?}: pipeline check: {error}"));
+                    }
+                }
+            }
+        }
+    }
+
+    let after = larp_gpu::shader_cache::counts();
+    println!(
+        "prepared       {translated}/{containers} unique shader containers from {files} files"
+    );
+    println!(
+        "shader cache   {} hits, {} new translations",
+        after.0.saturating_sub(before.0),
+        after.1.saturating_sub(before.1)
+    );
+    println!(
+        "pipeline checks {checked} attempted, {pipeline_failures} rejected, {unsupported} unsupported stages"
+    );
+    for sample in samples {
+        tracing::warn!("{sample}");
+    }
+    if containers == 0 {
+        anyhow::bail!("no shader containers were found under the selected game folder");
+    }
+    Ok(())
+}
