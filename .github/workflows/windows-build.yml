@@ -24,9 +24,12 @@ jobs:
         env:
           RUSTFLAGS: "-C target-cpu=sandybridge"
         run: cargo build --locked --release --target x86_64-pc-windows-msvc -p larp
-      - name: Upload larp.exe
+      - name: Name executable for AURA launcher
+        shell: pwsh
+        run: Copy-Item target/x86_64-pc-windows-msvc/release/larp.exe target/x86_64-pc-windows-msvc/release/aura.exe
+      - name: Upload aura.exe
         uses: actions/upload-artifact@v4
         with:
-          name: larp-windows-x64-release
-          path: target/x86_64-pc-windows-msvc/release/larp.exe
+          name: aura-windows-x64-release
+          path: target/x86_64-pc-windows-msvc/release/aura.exe
           if-no-files-found: error
