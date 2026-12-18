@@ -27,6 +27,15 @@ jobs:
       - name: Name executable for AURA launcher
         shell: pwsh
         run: Copy-Item target/x86_64-pc-windows-msvc/release/larp.exe target/x86_64-pc-windows-msvc/release/aura.exe
+      - name: Stage executable in AURA launcher package
+        shell: pwsh
+        run: Copy-Item target/x86_64-pc-windows-msvc/release/aura.exe distro/AURA/bin/aura.exe
+      - name: Upload AURA launcher package
+        uses: actions/upload-artifact@v4
+        with:
+          name: aura-launcher-package
+          path: distro/AURA
+          if-no-files-found: error
       - name: Upload aura.exe
         uses: actions/upload-artifact@v4
         with:
