@@ -122,6 +122,16 @@ $env:LARP_DYN_LOD = '15,19,0.5,0.75'
 $env:LARP_ALLOW_NO_RT = '1'
 $env:LARP_SHADER_REPLACE = Join-Path $bin 'shader-replace-softrt'
 
+# Heap de shaders da NVIDIA no padrao do driver (512 MiB) derruba o jogo com 0x887A0005:
+# se ainda estiver no padrao, pede administrador uma vez para subir para 1024 MiB.
+try {
+    $heap = & (Join-Path $bin 'aura.exe') nv-profile 2>$null | Out-String
+    if ($heap -match "aura\.exe: in no profile|aura\.exe: [^\r\n]*512 MiB") {
+        Write-Host 'AURA: heap de shaders da NVIDIA em 512 MiB (causa o crash 0x887A0005). Aceite o pedido de administrador para corrigir (uma vez so).'
+        Start-Process -FilePath (Join-Path $bin 'aura.exe') -ArgumentList 'nv-profile', '--mb', '1024' -Verb RunAs -Wait -WindowStyle Hidden
+    }
+} catch { Write-Warning "AURA: heap de shaders nao corrigido ($($_.Exception.Message)). Rode fix-nvidia-crash-ADMIN.cmd como administrador." }
+
 # Prepare into the same translation cache used by play. This is an explicit
 # launcher action, so the user can do it once before the first session.
 if ($PrepareShaders) {
@@ -142,16 +152,6 @@ if ($PrepareShaders) {
 # Optional: uncomment to enable MFGUnlocker (DLSS FG on RTX 30-series) or HDR10 output:
 # $env:LARP_MFG_UNLOCKER = '1'
 # $env:LARP_HDR = '1'
-
-# Heap de shaders da NVIDIA no padrao do driver (512 MiB) derruba o jogo com 0x887A0005:
-# se ainda estiver no padrao, pede administrador uma vez para subir para 1024 MiB.
-try {
-    $heap = & (Join-Path $bin 'aura.exe') nv-profile 2>$null | Out-String
-    if ($heap -match "aura\.exe: in no profile|aura\.exe: [^\r\n]*512 MiB") {
-        Write-Host 'AURA: heap de shaders da NVIDIA em 512 MiB (causa o crash 0x887A0005). Aceite o pedido de administrador para corrigir (uma vez so).'
-        Start-Process -FilePath (Join-Path $bin 'aura.exe') -ArgumentList 'nv-profile', '--mb', '1024' -Verb RunAs -Wait -WindowStyle Hidden
-    }
-} catch { Write-Warning "AURA: heap de shaders nao corrigido ($($_.Exception.Message)). Rode fix-nvidia-crash-ADMIN.cmd como administrador." }
 
 # Memoria: RAM + arquivo de paginacao abaixo de 32 GB fecha o jogo ou deixa texturas sem carregar.
 try {
