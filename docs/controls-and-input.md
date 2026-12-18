@@ -9,7 +9,7 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 ### Capturing & Releasing the Mouse
 - In `auto`, an active physical controller takes priority. Keyboard/mouse mapping returns after the last active pad has been idle for 300 ms, or immediately when it disconnects. `mnk` keeps the configured bindings available regardless of past controller input.
 - While captured, a sampled short button/trigger press remains available to the next current pad reading for up to 100 ms. This does not change key bindings, extend mouse movement or generate repeated presses.
-- **Capture mouse:** Wait for startup shader compilation to finish, then **left-click inside the game window** (when no controller is active, or anytime when `LARP_CONTROLS=mnk`).
+- **Capture mouse:** **Left-click inside the game window** (when no controller is active, or anytime when `LARP_CONTROLS=mnk`). Startup pipeline prewarming continues in the background; the title still waits for required pipelines at the later render-phase/world load.
 - **Release mouse:** Press **`F10`** (opens the settings overlay) or **`Alt+Tab`** out of the window.
 
 ### Default PC Keyboard & Mouse Bindings
@@ -113,7 +113,7 @@ Without extra files, `larp.exe` reads pads through **XInput**, which only sees X
 
 Notes:
 - **Button prompts are chosen once at start.** If the pad is connected after the game has picked its prompts, `LARP_PROMPTS=auto` can show keyboard key caps. Force the style you want in `launch.ps1`: `$env:LARP_PROMPTS = 'xbox'`. Also make sure `LARP_CONTROLS` is not `mnk`.
-- **Input starts once pipeline compilation reaches 100 %**, the same as for any pad.
+- **Keyboard and controller input remain available during startup pipeline prewarming.** The title still waits for required pipelines at the later world-loading phase.
 - **A DualSense read by SDL gets no adaptive triggers or light bar effects** (see section 2). Leave `SDL3.dll` out if you only play with a PlayStation pad.
 
 ### Nintendo Layout: Buttons by Printed Letter Instead of Position
