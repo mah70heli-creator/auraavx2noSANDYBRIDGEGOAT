@@ -134,6 +134,14 @@ enum Command {
         #[arg(long)]
         jobs: Option<std::num::NonZeroUsize>,
     },
+    /// Prepare translated shaders in AURA's persistent gameplay cache.
+    /// Full checks every eligible shader pipeline; Balanced checks compute and previously drawn graphics;
+    /// Fast translates into the cache without creating D3D12 pipelines.
+    PrepareShaders {
+        paths: Vec<PathBuf>,
+        #[arg(long, value_enum, default_value_t = translate::PrepareMode::Balanced)]
+        prepare_mode: translate::PrepareMode,
+    },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -251,6 +259,9 @@ fn main() -> Result<()> {
                 larp_hle::translate_as_host(n);
             }
             translate::run(paths, validate, pipelines, list, jobs.map(std::num::NonZeroUsize::get))
+        }
+        Command::PrepareShaders { paths, prepare_mode } => {
+            translate::prepare_shaders(paths, prepare_mode)
         }
         Command::Run {
             exe,
