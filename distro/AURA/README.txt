@@ -25,6 +25,12 @@ GERACAO DE QUADROS: no F10, "Gerador de quadros" (xess, mvfg...) e "Geracao de q
 MEMORIA: RAM + arquivo de paginacao precisam somar 32 GB ou mais (40 recomendado);
 o aura.cmd avisa se for menos.
 
+PREPARAR SHADERS E MODOS DE PIPELINE
+- Rode aura.cmd -PipelineOptions para selecionar Full, Balanced ou Fast.
+- A opcao 4 alterna Lazy Pipeline Compilation, que e independente do modo de preparacao.
+- Rode aura.cmd -PrepareShaders antes de jogar para preencher o cache persistente de shaders.
+- Full valida todos os pipelines de shader elegiveis; Balanced valida compute e shaders graficos usados antes; Fast so traduz e grava shaders no cache.
+- Lazy reduz a compilacao inicial pulando o replay completo dos pipelines graficos; os pipelines menos usados sao compilados quando o jogo precisar deles.
 INSTALAR DO ZERO
 1. Extraia o zip inteiro numa pasta sua (nao abra os arquivos de dentro do WinRAR).
 2. Rode o configure.cmd e digite o caminho da pasta onde esta o game_scarlett_master.exe.
@@ -48,6 +54,12 @@ FRAME GENERATION: in F10, "Frame generator" (xess, mvfg...) and "Frame generatio
 MEMORY: RAM + page file must add up to 32 GB or more (40 recommended); aura.cmd
 warns when it is less.
 
+SHADER PREPARATION AND PIPELINE MODES
+- Run aura.cmd -PipelineOptions to choose Full, Balanced or Fast.
+- Option 4 toggles Lazy Pipeline Compilation independently of the preparation mode.
+- Run aura.cmd -PrepareShaders before playing to populate the persistent shader cache.
+- Full validates every eligible shader pipeline; Balanced validates compute and previously drawn graphics shaders; Fast only translates shaders into the cache.
+- Lazy reduces startup work by skipping the full graphics-pipeline replay; less-used pipelines are compiled when the game first needs them.
 FRESH INSTALL
 1. Extract the whole zip to a folder of yours (do not run files from inside WinRAR).
 2. Run configure.cmd and type the path of the folder with game_scarlett_master.exe.
