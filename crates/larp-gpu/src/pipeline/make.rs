@@ -1524,6 +1524,23 @@ fn preload_selected(lazy: bool, compute: bool, drawn: bool) -> bool {
     !lazy || compute || drawn
 }
 
+#[cfg(test)]
+mod lazy_pipeline_tests {
+    use super::preload_selected;
+
+    #[test]
+    fn eager_mode_preloads_all_and_lazy_mode_keeps_compute_and_drawn_graphics() {
+        for compute in [false, true] {
+            for drawn in [false, true] {
+                assert!(preload_selected(false, compute, drawn));
+            }
+        }
+        assert!(preload_selected(true, true, false), "compute stays preloaded");
+        assert!(preload_selected(true, false, true), "previously drawn graphics stay preloaded");
+        assert!(!preload_selected(true, false, false), "unused graphics are lazy");
+    }
+}
+
 fn listed() {
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
