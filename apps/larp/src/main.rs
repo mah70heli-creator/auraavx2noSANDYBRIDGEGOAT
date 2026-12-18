@@ -375,6 +375,27 @@ mod tests {
     }
 
     #[test]
+    fn prepare_shaders_accepts_the_three_pipeline_profiles() {
+        for (mode, expected) in [
+            ("full", translate::PrepareMode::Full),
+            ("balanced", translate::PrepareMode::Balanced),
+            ("fast", translate::PrepareMode::Fast),
+        ] {
+            let parsed = Cli::try_parse_from([
+                "aura",
+                "prepare-shaders",
+                "game-folder",
+                "--prepare-mode",
+                mode,
+            ]).unwrap();
+            match parsed.command {
+                super::Command::PrepareShaders { prepare_mode, .. } => assert_eq!(prepare_mode, expected),
+                other => panic!("expected PrepareShaders, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn config_distinguishes_a_game_file_from_its_directory() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         assert_eq!(describe_game_dir(Some(dir)), dir.display().to_string());
