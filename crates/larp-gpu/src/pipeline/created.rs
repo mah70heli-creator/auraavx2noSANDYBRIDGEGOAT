@@ -832,6 +832,46 @@ pub(crate) fn drawn() -> HashSet<String> {
         .map_or_else(HashSet::new, |bytes| drawn_index(&bytes).0)
 }
 
+/// Shader-container hashes named by graphics pipelines that a previous run actually drew.
+/// Used by Balanced offline preparation, so a cold cache prepares useful shaders first.
+pub(crate) fn drawn_shader_hashes() -> HashSet<String> {
+    let drawn = drawn();
+    if drawn.is_empty() {
+        return HashSet::new();
+    }
+    let Some(dir) = super::blobs::dir() else {
+        return HashSet::new();
+    };
+    let shaders = match read_or_empty(&dir.join(SHADERS_FILE)) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            tracing::warn!(error = %error, "pipeline history: drawn shaders could not be read");
+            return HashSet::new();
+        }
+    };
+    let list = match list_bytes_in(dir) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            tracing::warn!(error = %error, "pipeline history: drawn pipeline list could not be read");
+            return HashSet::new();
+        }
+    };
+    let (mut stored, _) = ListedShaders::new(&shaders);
+    let mut states = GraphicsStates::default();
+    let mut needed = HashSet::new();
+    visit_listed(&list, |listed| {
+        if !drawn.contains(&listed.key_cached(&mut states)) {
+            return;
+        }
+        for &(stage, short) in listed.shaders().iter() {
+            if let Some(shader) = stored.resolve(stage, short) {
+                needed.insert(shader.hash.clone());
+            }
+        }
+    });
+    needed
+}
+
 /// make::key_of emits 32 hex digits. Only a short hex suffix is a torn key.
 /// Preserve complete keys without LF and leave unfamiliar records intact.
 fn drawn_index(bytes: &[u8]) -> (HashSet<String>, usize) {
