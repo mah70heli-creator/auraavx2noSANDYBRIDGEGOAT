@@ -1,55 +1,26 @@
-# VODKA without AVX2 (Ivy Bridge build)
+# Sandy Bridge / Ivy Bridge instruction compatibility in AURA
 
-This branch is upstream VODKA (skuza-oss/vodka, v0.7.0) plus one patch: it runs on CPUs
-without AVX2 (Ivy Bridge, Sandy Bridge-E and the like).
+AURA's pre-Haswell translator is implemented in `apps/larp/src/ivy_bridge.rs` and `apps/larp/src/ivy_bridge_rewriter.rs`.
 
-- `vodka.exe` is built with `target-cpu=sandybridge` instead of `x86-64-v3` (`scripts/build-release.ps1`).
-- At load, a static translator (`apps/larp/src/ivy_bridge*.rs`, `crates/larp-loader/src/ud2_traps.rs`)
-  rewrites the AVX2, FMA, BMI, LZCNT and MOVBE instructions of the game image and its DLLs.
-  A few instructions that cannot be rewritten become UD2 traps that are emulated when hit.
-- Nothing else is changed: the GPU requirements are upstream's (an RTX card; see README.md).
-  For GTX 10 (Pascal) cards use the branch `pascalvodka-ivybridge`, which is PascalVODKA with the same patch.
+## Runtime integration
 
-Status: built by the release workflow (`.github/workflows/release-ivybridge.yml`) and started on a GTX 1080 +
-i7-4930K (no AVX2): the translator ran and the game reached pipeline compilation. Rendering on an RTX card is
-not confirmed yet; the GTX 1080 cannot run VODKA's GPU path.
+The launcher checks host CPU feature bits with CPUID and rewrites mapped PE executable sections before the title starts executing. The run path invokes the translator for the main executable and loaded DLL images. A host that supports every feature covered by the translator skips rewriting.
 
-Updating: `git fetch upstream --tags`, merge the new tag, rebuild.
-Credits: the translator comes from the unlarp-ivybridge work (allydevs0). Licence GPL-3.0, as upstream.
+## Features handled
 
-## Sandy Bridge patch (F16C)
+The rewriter detects unsupported instructions using iced-x86's instruction metadata and CPU-specific feature flags. It handles AVX2 integer/permutation operations, FMA, BMI1/BMI2, LZCNT/TZCNT, F16C conversions, MOVBE, CLZERO, CLWB, MONITORX and MWAITX.
 
-Sandy Bridge (Core i7-2700K and similar) lacks F16C, which Ivy Bridge added. On top of the above:
+Translation strategies include:
+- exact-size in-place substitutions where possible;
+- nearby code-slab trampolines for expansions;
+- safe fusion of short unsupported instructions with neighboring instructions;
+- short branch islands where a rel32 patch will not fit;
+- registered UD2 fallback traps for instructions that cannot safely be rewritten.
 
-- `CpuSupport.f16c` is detected from CPUID, and F16C instructions count as unsupported when it is missing.
-- Those instructions (`VCVTPH2PS`, `VCVTPS2PH`) become UD2 traps and are emulated in software by
-  `crates/larp-loader/src/ud2_traps.rs`, using `crates/larp-loader/src/f16_soft.rs`.
-- The conversions were checked bit-for-bit against real F16C hardware: all 65,536 half inputs and all 2^32 single
-  inputs in all four rounding modes. The hardware ignores MXCSR.DAZ/FTZ for these instructions and honours
-  MXCSR.RC when imm8[2] is set; the emulation does the same.
-- Not tested on Windows or on a Sandy Bridge CPU. Each trapped instruction costs a software exception, so code that
-  uses F16C in a hot loop will be slow; the next step would be a trampoline translation instead of a trap.
+Trampolines relocate RIP-relative memory operands and preserve stack-relative addressing. Direct branch targets and PE function boundaries are tracked so the planner avoids overwriting entry points.
 
-## F16C lowering paths (`ivy_bridge_rewriter.rs`)
+## Build and validation
 
-F16C conversions are rewritten at load time into a trampoline (the UD2 trap path above is only a fallback). Three
-lowerings exist, chosen per instruction by `emit_f16c`:
+The Windows CI workflow builds the complete release workspace for `x86_64-pc-windows-msvc`, runs workspace tests while skipping native JIT execution tests on hosted CI, then packages the launcher as `dist/aura.exe`.
 
-- **Vector `VCVTPH2PS`** (`emit_f16c_ph2ps_vector`): branch-free AVX1, four lanes at a time, no `PUSHFQ`/`POPFQ`, no
-  general-purpose register saves. Used for every VEX-encoded form (XMM/YMM destination, register or memory source).
-- **Vector `VCVTPS2PH`** (`emit_f16c_ps2ph_vector`): same style, for the static rounding modes (`imm8` bit 2 clear).
-  Rounding is done in integer arithmetic and, for half subnormals, by exact scaling plus a manual round decision,
-  so MXCSR.RC / DAZ / FTZ cannot influence the result, as on hardware.
-- **Scalar lowering** (`emit_f16c_scalar`): the previous per-lane code. Still used for `VCVTPS2PH` with `imm8` bit 2 set
-  (round using the live MXCSR.RC) and for any non-VEX encoding.
-
-Verification done on an F16C-capable machine by executing the emitted machine code and comparing with the hardware
-instruction: all 65,536 half inputs for every `VCVTPH2PS` form and MXCSR DAZ/FTZ/RC state; all 2^32 float inputs for
-`VCVTPS2PH` in all four rounding modes under several MXCSR states; XMM/YMM/memory/RSP-based/high-register forms, with
-checks that no other vector register, general register or arithmetic flag changes. The CI tests
-`native_exec_f16c_ph2ps_vector_matches_hardware_for_all_halves` and `native_exec_f16c_ps2ph_vector_matches_hardware`
-repeat a (sampled, for `VCVTPS2PH`) comparison through the real rewriter on the runner.
-
-Measured on a non-Sandy-Bridge CPU, one conversion (emitted code in a tight loop): `VCVTPH2PS` XMM 19.7 ns -> 2.5 ns,
-YMM 23.1 -> 4.3 ns; `VCVTPS2PH` XMM RNE 19.7 -> 3.7 ns, YMM 24.9 -> 7.0 ns. Not measured on a Sandy Bridge CPU or on
-the title itself; how much of a frame this is depends on how often the title converts half floats.
+A successful CI build confirms compilation and unit tests; it does not prove that a specific game reaches gameplay on a Sandy Bridge machine. Runtime validation must be done on the target hardware and should include translator logs and the first exception's instruction address.

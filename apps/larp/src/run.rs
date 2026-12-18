@@ -2,8 +2,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-use crate::{Console, Unimplemented, cpu_audit};
-#[cfg(windows)] use crate::ivy_bridge;
+use crate::{Console, Unimplemented};
 
 pub fn run(
     exe: &Path,
@@ -52,8 +51,9 @@ pub fn run(
     larp_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
     // Keep an owner in this scope until the watchdog guard has joined its worker.
     let image = Arc::new(larp_loader::load(&prepared, &images)?);
-    cpu_audit::audit_image(exe.file_name().unwrap_or_default().to_string_lossy().as_ref(), &image);
-    #[cfg(windows)] unsafe { ivy_bridge::install_image(exe.file_name().unwrap_or_default().to_string_lossy().as_ref(), &image)? };
+    // Rewrite unsupported Zen 2 instructions before imports, hooks, TLS or title code can execute.
+    // SAFETY: the image is freshly mapped and no title thread has started.
+    unsafe { crate::ivy_bridge::install_image(exe.file_name().unwrap_or_default().to_string_lossy().as_ref(), &image)? };
     // The title's watchdog is fed while a draw or dispatch waits for its
     // pipeline (`larp_gpu::pipeline`, "wait for every pipeline").
     if let Some(heartbeat) = larp_loader::watchdog_heartbeat(image.base(), &original_hash) {
@@ -104,7 +104,8 @@ pub fn run(
     larp_hle::cardmem::ask(card_budget.map(|mb| mb << 20));
     let dlls = larp_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
-        #[cfg(windows)] unsafe { ivy_bridge::install_image(name, dll)? };
+        // SAFETY: newly mapped DLL; imports are unbound and its entry point has not run.
+        unsafe { crate::ivy_bridge::install_image(name, dll)? };
         println!("title dll      {name} at {:#x}", dll.base());
         larp_hle::runtime::set_image_path(dll.base(), &title_dir.join(name));
     }
@@ -271,6 +272,14 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    // Translate title and statically loaded title DLLs for Sandy/Ivy Bridge before any title code runs.
+    // SAFETY: all images are mapped and the title has not started executing.
+    unsafe {
+        crate::ivy_bridge::install_image(&exe_name, &image)?;
+        for (name, dll) in &dlls {
+            crate::ivy_bridge::install_image(name, dll)?;
+        }
+    }
     // Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mousehook::install(image.base()) };
@@ -587,6 +596,11 @@ impl LateDlls {
                     &self.cache_dir,
                     &wanted,
                 )?;
+                // Rewrite unsupported instructions in DLLs loaded later by the title, too.
+                // SAFETY: these images are mapped and their DllMain has not run yet.
+                for (name, dll) in &new {
+                    unsafe { crate::ivy_bridge::install_image(name, dll)?; }
+                }
                 let hle = larp_hle::HleResolver::new(self.host.clone());
                 let old = larp_loader::WithTitleDlls {
                     inner: &hle,

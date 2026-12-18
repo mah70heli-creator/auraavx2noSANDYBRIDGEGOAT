@@ -10,6 +10,7 @@ use iced_x86::{
 use larp_loader::{CodeSlab, LoadedImage, patch_code, register_ud2_traps};
 use larp_pe::ImageInfo;
 use std::collections::{BTreeMap, HashSet};
+use std::sync::{Mutex, OnceLock};
 
 // Declare before every helper that emits translated instructions.
 macro_rules! emit {
@@ -605,9 +606,11 @@ pub(crate) unsafe fn rewrite_sections(
         all_sec_patches.push((sec_va, sec_len, patches));
     }
 
-    let (slabs_used, slab_bytes_used) = slabs.seal_all()?;
+    let (slabs_used, slab_bytes_used, live_slabs) = slabs.seal_all()?;
     stats.slabs_allocated = slabs_used;
     stats.slab_bytes_used = slab_bytes_used;
+    // Keep every executable slab mapped for the lifetime of patched code.
+    retain_code_slabs(live_slabs);
 
     if !trap_entries.is_empty() {
         register_ud2_traps(trap_entries);
@@ -723,6 +726,18 @@ unsafe fn collect_pe_code_targets(base: usize, info: &ImageInfo) -> HashSet<u64>
     targets
 }
 
+// The executable trampolines remain live for as long as patched title code
+// can branch to them. CodeSlab::Drop calls VirtualFree, so ownership must be
+// kept beyond rewrite_sections() rather than ending after seal_all().
+static LIVE_CODE_SLABS: OnceLock<Mutex<Vec<CodeSlab>>> = OnceLock::new();
+
+fn retain_code_slabs(slabs: Vec<CodeSlab>) {
+    let live = LIVE_CODE_SLABS.get_or_init(|| Mutex::new(Vec::new()));
+    live.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .extend(slabs);
+}
+
 struct SlabPool {
     base: usize,
     image_span: usize,
@@ -761,14 +776,18 @@ impl SlabPool {
         Ok(start_rip)
     }
 
-    fn seal_all(self) -> Result<(usize, usize)> {
+    fn seal_all(self) -> Result<(usize, usize, Vec<CodeSlab>)> {
         let count = self.slabs.len();
         let mut total_used = 0usize;
+        let mut live_slabs = Vec::with_capacity(count);
         for (slab, used) in self.slabs {
             total_used += used;
             slab.seal(used)?;
+            // Moving the slab into the return value prevents Drop from
+            // VirtualFree'ing executable trampoline memory after sealing.
+            live_slabs.push(slab);
         }
-        Ok((count, total_used))
+        Ok((count, total_used, live_slabs))
     }
 }
 
@@ -891,8 +910,10 @@ fn coalesce_trampoline_tail(
     chain: &mut Vec<Instruction>,
     total_unsup: &mut usize,
 ) -> usize {
-    const MAX_BRIDGE: usize = 3;
-    const MAX_CHAIN_INSNS: usize = 24;
+    // Conservative mode: don't merge unrelated instructions into a single relocated block.
+    // This reduces the chance of stale branch/RIP-relative behavior around rewritten code.
+    const MAX_BRIDGE: usize = 0;
+    const MAX_CHAIN_INSNS: usize = 1;
 
     let mut end_idx = start_end_idx;
     let mut pending: Vec<(usize, Instruction, bool)> = Vec::with_capacity(MAX_BRIDGE);
@@ -1636,7 +1657,8 @@ fn find_cc_cave(
 // Low-level emission & relocation helpers
 // ---------------------------------------------------------------------------
 
-fn encode_into(buf: &mut Vec<u8>, cur_rip: &mut u64, ins: &Instruction) -> Result<()> {
+/// Encodes one instruction without interpreting synthetic RIP-relative operands.
+fn encode_raw_into(buf: &mut Vec<u8>, cur_rip: &mut u64, ins: &Instruction) -> Result<()> {
     let mut enc = Encoder::new(64);
     let len = enc
         .encode(ins, *cur_rip)
@@ -1646,6 +1668,69 @@ fn encode_into(buf: &mut Vec<u8>, cur_rip: &mut u64, ins: &Instruction) -> Resul
     buf.extend_from_slice(&bytes);
     *cur_rip += len as u64;
     Ok(())
+}
+
+/// Encodes an instruction emitted by the translator.
+///
+/// `mem_from_ins()` represents an original RIP-relative effective address as
+/// `[rip + absolute_target]`. Those synthetic instructions have IP == 0, so
+/// convert that absolute target to a displacement for this trampoline here.
+/// If the target is outside rel32 reach, materialize it in a preserved GPR;
+/// this is required for translated AVX2/FMA instructions as well as relocated
+/// original instructions.
+fn encode_into(buf: &mut Vec<u8>, cur_rip: &mut u64, ins: &Instruction) -> Result<()> {
+    if ins.is_ip_rel_memory_operand() {
+        // iced-x86 stores the absolute target address in the displacement
+        // field for ALL RIP-relative instructions (decoded and synthesized).
+        // The original instruction IP is not needed to recover this target.
+        // Handle every RIP-relative instruction here, regardless of IP value.
+        let target = ins.ip_rel_memory_address();
+
+        // Probe instruction length with a reachable target, never with the
+        // original far displacement. RIP-relative memory always uses disp32.
+        let mut probe_ins = *ins;
+        let probe_target = cur_rip
+            .checked_add(0x1000)
+            .context("RIP-relative probe target overflow")?;
+        probe_ins.set_memory_displacement64(probe_target);
+        probe_ins.set_memory_displ_size(4);
+        let mut probe = Encoder::new(64);
+        let probe_len = probe
+            .encode(&probe_ins, *cur_rip)
+            .map_err(|e| anyhow::anyhow!(
+                "probe RIP-relative {:?} at {cur_rip:#x}: {e:?}",
+                ins.code()
+            ))?;
+        let next_ip = cur_rip
+            .checked_add(probe_len as u64)
+            .context("RIP-relative next IP overflow")?;
+        let delta = target as i128 - next_ip as i128;
+
+        if i32::try_from(delta).is_ok() {
+            // Encoder expects the absolute target address in the instruction,
+            // not the computed rel32. It calculates the new disp32 from cur_rip.
+            return encode_raw_into(buf, cur_rip, ins);
+        }
+
+        // Out of rel32 reach: preserve a scratch GPR and convert RIP-relative
+        // addressing to [scratch+0]. This also covers non-synthetic decoded
+        // instructions that arrive here without going through the relocation
+        // helper first.
+        let scratch = pick_gpr(&ins_forbidden_regs(ins));
+        emit!(buf, cur_rip, Code::Push_r64, scratch);
+        emit!(buf, cur_rip, Code::Mov_r64_imm64, scratch, target);
+        let mut absolute = *ins;
+        absolute.set_memory_base(scratch);
+        absolute.set_memory_index(Register::None);
+        absolute.set_memory_index_scale(1);
+        absolute.set_memory_displacement64(0);
+        absolute.set_memory_displ_size(0);
+        encode_raw_into(buf, cur_rip, &absolute)?;
+        emit!(buf, cur_rip, Code::Pop_r64, scratch);
+        return Ok(());
+    }
+
+    encode_raw_into(buf, cur_rip, ins)
 }
 
 fn emit0(buf: &mut Vec<u8>, cur_rip: &mut u64, code: Code) -> Result<()> {
@@ -1774,13 +1859,17 @@ fn mem_from_ins(ins: &Instruction, extra_disp: i64, sp_off: i64) -> Result<Memor
 }
 
 fn emit_relocated_ins(buf: &mut Vec<u8>, cur_rip: &mut u64, ins: &Instruction, sp_off: i64) -> Result<()> {
-    if sp_off == 0 || ins.memory_base() != Register::RSP {
-        return encode_into(buf, cur_rip, ins);
-    }
+    // All RIP-relative relocation now goes through encode_into(), which
+    // computes the original effective address and either emits a new rel32
+    // displacement or materializes the address in a preserved scratch GPR.
+    // Keeping relocation in one place avoids double-adjusting a decoded
+    // instruction whose IP still refers to its source location.
     let mut copy = *ins;
-    let m = mem_from_ins(ins, 0, sp_off)?;
-    copy.set_memory_displacement64(m.displacement as u64);
-    copy.set_memory_displ_size(m.displ_size);
+    if ins.memory_base() == Register::RSP && sp_off != 0 {
+        let m = mem_from_ins(ins, 0, sp_off)?;
+        copy.set_memory_displacement64(m.displacement as u64);
+        copy.set_memory_displ_size(m.displ_size);
+    }
     encode_into(buf, cur_rip, &copy)
 }
 
@@ -3496,6 +3585,19 @@ fn emit_split_binary(
         Some(pick_ymm(&forbidden))
     };
 
+    // RIP-relative AVX2 memory operands may be out of rel32 reach from
+    // the translator's far-away trampoline. Materialize the original target
+    // in a preserved scratch GPR and use base+offset for the two 128-bit lanes.
+    let rip_mem_base = if op2_mem && ins.is_ip_rel_memory_operand() {
+        let mut gpr_forbidden = ins_forbidden_regs(ins);
+        let scratch = pick_gpr(&gpr_forbidden);
+        emit!(buf, cur_rip, Code::Push_r64, scratch);
+        emit!(buf, cur_rip, Code::Mov_r64_imm64, scratch, ins.ip_rel_memory_address());
+        Some(scratch)
+    } else {
+        None
+    };
+
     let frame = if t2_y.is_some() { 64i64 } else { 32i64 };
     emit_lea_rsp(buf, cur_rip, -frame)?;
     emit!(buf, cur_rip, Code::VEX_Vmovups_ymmm256_ymm, mem_base_disp(Register::RSP, 0), t1_y);
@@ -3518,8 +3620,11 @@ fn emit_split_binary(
     };
 
     if op2_mem {
-        let hi = mem_from_ins(ins, 16, frame)?;
-        let lo = mem_from_ins(ins, 0, frame)?;
+        let (hi, lo) = if let Some(base) = rip_mem_base {
+            (mem_base_disp(base, 16), mem_base_disp(base, 0))
+        } else {
+            (mem_from_ins(ins, 16, frame)?, mem_from_ins(ins, 0, frame)?)
+        };
         emit_op(buf, cur_rip, t1_x, t1_x, None, Some(hi))?;
         emit_op(buf, cur_rip, xmm_reg(dst_y), xmm_reg(src1_y), None, Some(lo))?;
     } else if let Some(t2y) = t2_y {
@@ -3539,6 +3644,9 @@ fn emit_split_binary(
     }
     emit!(buf, cur_rip, Code::VEX_Vmovups_ymm_ymmm256, t1_y, mem_base_disp(Register::RSP, 0));
     emit_lea_rsp(buf, cur_rip, frame)?;
+    if let Some(base) = rip_mem_base {
+        emit!(buf, cur_rip, Code::Pop_r64, base);
+    }
     Ok(())
 }
 
@@ -4689,4 +4797,131 @@ mod tests {
 }
 
 
+/// Regression: translated AVX instructions can contain an absolute RIP target
+/// that is not reachable from the separately allocated trampoline slab.
+#[cfg(test)]
+mod synthetic_rip_operand_tests {
+    use super::*;
 
+    #[test]
+    fn near_relocated_decoded_rip_operand_keeps_original_target() {
+        let source_ip = 0x0000_0000_FA00_0000u64;
+        let target = source_ip + 0x0200_0000;
+        let operand = MemoryOperand::new(
+            Register::RIP,
+            Register::None,
+            1,
+            target as i64,
+            4,
+            false,
+            Register::None,
+        );
+        let mut ins = Instruction::with3(
+            Code::VEX_Vorps_ymm_ymm_ymmm256,
+            Register::YMM1,
+            Register::YMM2,
+            operand,
+        )
+        .expect("construct decoded-style VORPS");
+        ins.set_ip(source_ip);
+
+        let trampoline_ip = source_ip + 0x0010_0000;
+        let mut bytes = Vec::new();
+        let mut rip = trampoline_ip;
+        emit_relocated_ins(&mut bytes, &mut rip, &ins, 0)
+            .expect("relocate near RIP operand");
+
+        let mut decoder = Decoder::with_ip(64, &bytes, trampoline_ip, DecoderOptions::NONE);
+        let relocated = decoder.decode();
+        assert_eq!(relocated.code(), Code::VEX_Vorps_ymm_ymm_ymmm256);
+        assert!(relocated.is_ip_rel_memory_operand());
+        assert_eq!(relocated.ip_rel_memory_address(), target);
+        assert!(!decoder.can_decode());
+    }
+
+    #[test]
+    fn far_relocated_decoded_rip_operand_uses_preserved_gpr() {
+        // Model a decoded AVX1 in-place replacement that still carries its
+        // original instruction IP, then emit it at a far-away trampoline.
+        let source_ip = 0x0000_0000_FA00_0000u64;
+        let operand = MemoryOperand::new(
+            Register::RIP,
+            Register::None,
+            1,
+            0xFAE7_BBFEu64 as i64,
+            4,
+            false,
+            Register::None,
+        );
+        let mut ins = Instruction::with3(
+            Code::VEX_Vorps_ymm_ymm_ymmm256,
+            Register::YMM1,
+            Register::YMM2,
+            operand,
+        )
+        .expect("construct decoded-style VORPS");
+        ins.set_ip(source_ip);
+        assert_ne!(ins.ip(), 0);
+        assert!(ins.is_ip_rel_memory_operand());
+        let target = ins.ip_rel_memory_address();
+
+        let mut bytes = Vec::new();
+        let mut rip = 0x0000_7FF8_4EB8_7BB5u64;
+        encode_into(&mut bytes, &mut rip, &ins).expect("encode far decoded RIP operand");
+
+        let mut decoder = Decoder::with_ip(64, &bytes, 0x0000_7FF8_4EB8_7BB5, DecoderOptions::NONE);
+        let push = decoder.decode();
+        let mov = decoder.decode();
+        let vorps = decoder.decode();
+        let pop = decoder.decode();
+
+        assert_eq!(push.mnemonic(), Mnemonic::Push);
+        assert_eq!(mov.mnemonic(), Mnemonic::Mov);
+        assert_eq!(mov.immediate64(), target);
+        assert_eq!(vorps.code(), Code::VEX_Vorps_ymm_ymm_ymmm256);
+        assert_ne!(vorps.memory_base(), Register::RIP);
+        assert_eq!(vorps.memory_displacement64(), 0);
+        assert_eq!(pop.mnemonic(), Mnemonic::Pop);
+        assert!(!decoder.can_decode());
+    }
+
+    #[test]
+    fn far_synthetic_rip_operand_uses_preserved_gpr() {
+        let target = 0x0000_0000_FAE7_BBE3u64;
+        let operand = MemoryOperand::new(
+            Register::RIP,
+            Register::None,
+            1,
+            target as i64,
+            4,
+            false,
+            Register::None,
+        );
+        let ins = Instruction::with3(
+            Code::VEX_Vorps_ymm_ymm_ymmm256,
+            Register::YMM1,
+            Register::YMM2,
+            operand,
+        )
+        .expect("construct VORPS");
+        assert_eq!(ins.ip(), 0, "synthetic instructions use IP zero");
+
+        let mut bytes = Vec::new();
+        let mut rip = 0x0000_7FF8_4EB8_7BB5u64;
+        encode_into(&mut bytes, &mut rip, &ins).expect("encode far RIP operand");
+
+        let mut decoder = Decoder::with_ip(64, &bytes, 0x0000_7FF8_4EB8_7BB5, DecoderOptions::NONE);
+        let push = decoder.decode();
+        let mov = decoder.decode();
+        let vorps = decoder.decode();
+        let pop = decoder.decode();
+
+        assert_eq!(push.mnemonic(), Mnemonic::Push);
+        assert_eq!(mov.mnemonic(), Mnemonic::Mov);
+        assert_eq!(vorps.code(), Code::VEX_Vorps_ymm_ymm_ymmm256);
+        assert_ne!(vorps.memory_base(), Register::RIP);
+        assert_eq!(vorps.memory_displacement64(), 0);
+        assert_eq!(pop.mnemonic(), Mnemonic::Pop);
+        assert!(!decoder.can_decode());
+    }
+}

@@ -7,17 +7,14 @@ mod advisor;
 mod agility;
 mod census;
 mod copyback;
-mod cpu_audit;
-#[cfg(windows)]
-mod ivy_bridge;
-#[cfg(windows)]
-mod ivy_bridge_rewriter;
 mod header;
 mod heap_events;
 mod hooks;
 mod host_name;
 mod hud_virtual;
 mod inspect;
+mod ivy_bridge;
+mod ivy_bridge_rewriter;
 mod mips;
 mod mods;
 #[cfg(windows)]

@@ -2,6 +2,9 @@
 //! Intel CPUs (such as Ivy Bridge / Core i5-3570K) that lack `LZCNT`, `BMI1`,
 //! `BMI2`, `AVX2`, or `FMA`.
 
+#[path = "cpu_audit.rs"]
+mod cpu_audit;
+
 use crate::ivy_bridge_rewriter::{CpuSupport, rewrite_image};
 use anyhow::Result;
 use larp_loader::LoadedImage;
@@ -92,6 +95,7 @@ pub fn host_support() -> CpuSupport {
 /// # Safety
 /// `image` is mapped and no title thread inside `image` is running yet.
 pub unsafe fn install_image(name: &str, image: &LoadedImage) -> Result<()> {
+    cpu_audit::audit_image(name, image);
     let cpu = host_support();
     if cpu.all_supported() {
         return Ok(());
