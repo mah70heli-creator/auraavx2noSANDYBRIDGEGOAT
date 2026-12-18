@@ -543,6 +543,19 @@ fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
     menu::input_with_state(held, pad_buttons, &raw_vks)
 }
 
+/// Only the settings overlay takes input away from the title. Pipeline
+/// prewarming must not disable keyboard, mouse, or controller input.
+fn title_input_blocked(settings_overlay_open: bool) -> bool {
+    settings_overlay_open
+}
+
+#[cfg(test)]
+#[test]
+fn startup_pipeline_prewarm_does_not_block_title_input() {
+    assert!(!title_input_blocked(false));
+    assert!(title_input_blocked(true));
+}
+
 #[cfg(test)]
 #[test]
 fn menu_poll_state_boundary_between_analog_drift_and_digital_close_button() {
@@ -949,9 +962,10 @@ impl Hub {
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let keys = perf_key(keys);
-        // Neutralise mapped mouse buttons as well as host keys/pads while
-        // the settings overlay or pipeline prewarm owns input.
-        let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
+        // The settings overlay owns input while it is open. Startup pipeline
+        // prewarming remains in the background; the title has its own wait for
+        // required pipelines during the later render-phase/world load.
+        let blocked = title_input_blocked(menu_input(&pads, &keys));
         let events = self.state().poll(&self.devices, pads, keys, blocked);
         stats::polled();
         self.deliver(events);
