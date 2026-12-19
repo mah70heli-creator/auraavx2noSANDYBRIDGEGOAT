@@ -9,7 +9,9 @@ use iced_x86::{
 };
 use larp_loader::{CodeSlab, LoadedImage, patch_code, register_ud2_traps};
 use larp_pe::ImageInfo;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
 use std::sync::{Mutex, OnceLock};
 
 // Declare before every helper that emits translated instructions.
@@ -43,6 +45,173 @@ macro_rules! emit {
 const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 const SLAB_CAP: usize = 16 * 1024 * 1024;
 const MAX_TRAMPOLINE_RESERVE: usize = 4096;
+
+// Addresses and code offsets do not need collision-resistant hashing. A small
+// FxHash-style hasher cuts the cost of the many branch-target/cave lookups.
+#[derive(Clone, Copy, Default)]
+struct FastHasher(u64);
+
+impl FastHasher {
+    #[inline]
+    fn mix(&mut self, value: u64) {
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            self.mix(u64::from_le_bytes(chunk.try_into().expect("8-byte chunk")));
+        }
+        for &byte in chunks.remainder() {
+            self.mix(u64::from(byte));
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, value: u32) {
+        self.mix(u64::from(value));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.mix(value);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, value: usize) {
+        self.mix(value as u64);
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct FastBuildHasher;
+
+impl BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> FastHasher {
+        FastHasher(0)
+    }
+}
+
+type FastSet<T> = HashSet<T, FastBuildHasher>;
+
+/// Tiny byte patch. Almost every patch fits in one x86 instruction, so keep it
+/// inline and avoid one heap allocation per rewritten in-place instruction.
+enum SmallBytes {
+    Inline { buf: [u8; 16], len: u8 },
+    Heap(Vec<u8>),
+}
+
+impl SmallBytes {
+    fn nops(len: usize) -> Self {
+        if len <= 16 {
+            Self::Inline {
+                buf: [0x90; 16],
+                len: len as u8,
+            }
+        } else {
+            Self::Heap(vec![0x90; len])
+        }
+    }
+
+    fn from_slice(bytes: &[u8]) -> Self {
+        if bytes.len() <= 16 {
+            let mut buf = [0u8; 16];
+            buf[..bytes.len()].copy_from_slice(bytes);
+            Self::Inline {
+                buf,
+                len: bytes.len() as u8,
+            }
+        } else {
+            Self::Heap(bytes.to_vec())
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { buf, len } => &buf[..usize::from(*len)],
+            Self::Heap(bytes) => bytes,
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        match self {
+            Self::Inline { buf, len } => &mut buf[..usize::from(*len)],
+            Self::Heap(bytes) => bytes,
+        }
+    }
+}
+
+/// Most trampolines contain one or two instructions. Keep those inline and
+/// spill to a Vec only when backward fusion extends a chain further.
+enum SmallInsns {
+    Inline {
+        items: [Instruction; 2],
+        len: u8,
+    },
+    Heap(Vec<Instruction>),
+}
+
+impl SmallInsns {
+    fn one(ins: Instruction) -> Self {
+        Self::Inline {
+            items: [ins, Instruction::default()],
+            len: 1,
+        }
+    }
+
+    fn two(first: Instruction, second: Instruction) -> Self {
+        Self::Inline {
+            items: [first, second],
+            len: 2,
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => usize::from(*len),
+            Self::Heap(items) => items.len(),
+        }
+    }
+
+    fn get(&self, idx: usize) -> Option<&Instruction> {
+        match self {
+            Self::Inline { items, len } if idx < usize::from(*len) => Some(&items[idx]),
+            Self::Inline { .. } => None,
+            Self::Heap(items) => items.get(idx),
+        }
+    }
+
+    fn last(&self) -> Option<&Instruction> {
+        self.len().checked_sub(1).and_then(|idx| self.get(idx))
+    }
+
+    fn push(&mut self, ins: Instruction) {
+        match self {
+            Self::Inline { items, len } if usize::from(*len) < 2 => {
+                items[usize::from(*len)] = ins;
+                *len += 1;
+            }
+            Self::Inline { items, len } => {
+                let mut spill = Vec::with_capacity(4);
+                spill.extend_from_slice(&items[..usize::from(*len)]);
+                spill.push(ins);
+                *self = Self::Heap(spill);
+            }
+            Self::Heap(items) => items.push(ins),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct CpuSupport {
@@ -152,11 +321,11 @@ pub unsafe fn rewrite_image(name: &str, image: &LoadedImage, cpu: &CpuSupport) -
 /// # Safety
 /// Every `(sec_va, sec_len)` must be readable committed memory belonging to the
 /// process and not concurrently executed by other threads.
-pub(crate) unsafe fn rewrite_sections(
+unsafe fn rewrite_sections(
     name: &str,
     base: usize,
     image_span: usize,
-    mut branch_targets: HashSet<u64>,
+    mut branch_targets: FastSet<u64>,
     exec_secs: &[(usize, usize)],
     cpu: &CpuSupport,
 ) -> Result<RewriteStats> {
@@ -192,15 +361,15 @@ pub(crate) unsafe fn rewrite_sections(
 
     // 3. Plan rewrites per section.
     enum Patch {
-        Bytes { va: u64, bytes: Vec<u8> },
+        Bytes { va: u64, bytes: SmallBytes },
     }
     enum PlanItem {
-        InPlace { va: u64, bytes: Vec<u8> },
+        InPlace { va: u64, bytes: SmallBytes },
         Trampoline {
             patch_va: u64,
             patch_len: usize,
             return_va: u64,
-            insns: Vec<Instruction>,
+            insns: SmallInsns,
         },
         ShortIsland {
             patch_va: u64,
@@ -221,7 +390,7 @@ pub(crate) unsafe fn rewrite_sections(
         let insns = &sec.insns;
         // SAFETY: mapped executable section bytes within `image`.
         let sec_bytes = unsafe { std::slice::from_raw_parts(sec.va as *const u8, sec.len) };
-        let mut claimed_caves: HashSet<u64> = HashSet::new();
+        let mut claimed_caves: FastSet<u64> = FastSet::default();
         // Track whether instruction `i` was already consumed (by in-place edit or forward fusion).
         let mut consumed = vec![false; insns.len()];
 
@@ -242,9 +411,9 @@ pub(crate) unsafe fn rewrite_sections(
             ) {
                 consumed[i] = true;
                 stats.in_place += 1;
-                let mut bytes = vec![0x90u8; ins.len()];
-                if ins.mnemonic() == Mnemonic::Mwaitx && bytes.len() >= 2 {
-                    bytes[0] = 0xF3; // `pause` (`F3 90`) + trailing `nop`s
+                let mut bytes = SmallBytes::nops(ins.len());
+                if ins.mnemonic() == Mnemonic::Mwaitx && ins.len() >= 2 {
+                    bytes.as_mut_slice()[0] = 0xF3; // `pause` (`F3 90`) + trailing `nop`s
                 }
                 items.push(PlanItem::InPlace {
                     va: ins.ip(),
@@ -268,13 +437,17 @@ pub(crate) unsafe fn rewrite_sections(
                 }
             }
 
+            // Classify the instruction once; the short/fusion/island/fallback
+            // branches below all need the same answer.
+            let translatable = can_translate(ins);
+
             // Can we emit a standalone 5-byte `jmp rel32` right at `ins.ip()`?
             // Coalesce consecutive unsupported instructions in the same straight-line
             // basic block (bridging up to 3 ordinary non-branching instructions between
             // them) to slash taken branches, BTB pressure, and I-cache hops on Ivy Bridge.
-            if ins.len() >= 5 && can_translate(ins) {
+            if ins.len() >= 5 && translatable {
                 consumed[i] = true;
-                let mut chain = vec![*ins];
+                let mut chain = SmallInsns::one(*ins);
                 let end_idx = coalesce_trampoline_tail(
                     insns,
                     i,
@@ -296,7 +469,7 @@ pub(crate) unsafe fn rewrite_sections(
             }
 
             // Short (< 5 byte) instruction: try forward fusion with insns[i + 1].
-            if can_translate(ins)
+            if translatable
                 && let Some(next_ins) = insns.get(i + 1)
                 && !consumed[i + 1]
                 && !next_ins.is_invalid()
@@ -305,7 +478,7 @@ pub(crate) unsafe fn rewrite_sections(
                 && can_fuse_neighbor(next_ins, cpu)
                 && ins.len() + next_ins.len() >= 5
             {
-                let mut pair = vec![*ins];
+                let mut pair = SmallInsns::one(*ins);
                 // Wait: if `next_ins` is itself unsupported, handle 1:1 swap if possible,
                 // or translate it directly in the same trampoline!
                 if is_unsupported(next_ins, cpu) {
@@ -346,7 +519,7 @@ pub(crate) unsafe fn rewrite_sections(
             }
 
             // Try backward fusion with `insns[i - 1]`.
-            if can_translate(ins) && i > 0 && !branch_targets.contains(&ins.ip()) {
+            if translatable && i > 0 && !branch_targets.contains(&ins.ip()) {
                 let prev_ins = &insns[i - 1];
                 if !consumed[i - 1]
                     && !prev_ins.is_invalid()
@@ -362,7 +535,7 @@ pub(crate) unsafe fn rewrite_sections(
                         patch_va: prev_ins.ip(),
                         patch_len: prev_ins.len() + ins.len(),
                         return_va: ins.next_ip(),
-                        insns: vec![*prev_ins, *ins],
+                        insns: SmallInsns::two(*prev_ins, *ins),
                     });
                     i += 1;
                     continue;
@@ -401,11 +574,11 @@ pub(crate) unsafe fn rewrite_sections(
                     && matches!(items.last(), Some(PlanItem::InPlace { va, .. }) if *va == prev_ins.ip())
                 {
                     let absorbed = if let Some(rep) = try_in_place_avx1(prev_ins) {
-                        Some(vec![rep, *ins])
+                        Some(SmallInsns::two(rep, *ins))
                     } else if matches!(prev_ins.mnemonic(), Mnemonic::Clwb | Mnemonic::Monitorx) {
-                        Some(vec![*ins])
+                        Some(SmallInsns::one(*ins))
                     } else if prev_ins.mnemonic() == Mnemonic::Mwaitx {
-                        Some(vec![Instruction::with(Code::Pause), *ins])
+                        Some(SmallInsns::two(Instruction::with(Code::Pause), *ins))
                     } else {
                         None
                     };
@@ -429,7 +602,7 @@ pub(crate) unsafe fn rewrite_sections(
 
             // Short-jump island: 2-byte `jmp rel8` to a 5-byte `0xCC` inter-function
             // alignment cave within ±127 bytes, which then `jmp rel32`s to `CodeSlab`.
-            if can_translate(ins)
+            if translatable
                 && ins.len() >= 2
                 && let Some(cave_va) = find_cc_cave(
                     sec.va as u64,
@@ -464,7 +637,7 @@ pub(crate) unsafe fn rewrite_sections(
             }
 
             // Fallback: 2-byte `ud2` + `nop`s handled by VEH (`ud2_traps`).
-            if !can_translate(ins) {
+            if !translatable {
                 *unhandled_mnemonics
                     .entry(format!("{:?}", ins.mnemonic()))
                     .or_default() += 1;
@@ -485,6 +658,12 @@ pub(crate) unsafe fn rewrite_sections(
 
         all_plans.push((sec.va, sec.len, items));
     }
+
+    // The decoded instruction stream and branch-target set are no longer needed
+    // once every section is planned. Release them before allocating slabs and
+    // trampoline buffers so large images do not hold both peak allocations.
+    drop(decoded_secs);
+    drop(branch_targets);
 
     if !unhandled_mnemonics.is_empty() {
         tracing::warn!(
@@ -520,9 +699,12 @@ pub(crate) unsafe fn rewrite_sections(
                     let rel8 = i8::try_from(cave_va as i64 - (patch_va + 2) as i64).with_context(
                         || format!("short island out of rel8 range: patch={patch_va:#x} cave={cave_va:#x}"),
                     )?;
-                    let mut short_bytes = vec![0x90u8; patch_len];
-                    short_bytes[0] = 0xEB;
-                    short_bytes[1] = rel8 as u8;
+                    let mut short_bytes = SmallBytes::nops(patch_len);
+                    {
+                        let bytes = short_bytes.as_mut_slice();
+                        bytes[0] = 0xEB;
+                        bytes[1] = rel8 as u8;
+                    }
                     patches.push(Patch::Bytes {
                         va: patch_va,
                         bytes: short_bytes,
@@ -536,14 +718,17 @@ pub(crate) unsafe fn rewrite_sections(
                     cave_bytes[1..5].copy_from_slice(&rel32.to_le_bytes());
                     patches.push(Patch::Bytes {
                         va: cave_va,
-                        bytes: cave_bytes.to_vec(),
+                        bytes: SmallBytes::from_slice(&cave_bytes),
                     });
                 }
                 PlanItem::Ud2Trap { ins } => {
                     trap_entries.push(ins);
-                    let mut bytes = vec![0x90u8; ins.len()];
-                    bytes[0] = 0x0F;
-                    bytes[1] = 0x0B;
+                    let mut bytes = SmallBytes::nops(ins.len());
+                    {
+                        let bytes = bytes.as_mut_slice();
+                        bytes[0] = 0x0F;
+                        bytes[1] = 0x0B;
+                    }
                     patches.push(Patch::Bytes {
                         va: ins.ip(),
                         bytes,
@@ -558,14 +743,14 @@ pub(crate) unsafe fn rewrite_sections(
                     let tramp_va = slabs.emit_trampoline(|buf, start_rip| {
                         let mut cur_rip = start_rip;
                         let mut ends_control_flow = false;
-                        for (idx, step) in insns.iter().enumerate() {
-                            if let Some(in_place) = is_unsupported(step, cpu)
-                                .then(|| try_in_place_avx1(step))
-                                .flatten()
-                            {
-                                emit_relocated_ins(buf, &mut cur_rip, &in_place, 0)?;
-                            } else if is_unsupported(step, cpu) {
-                                emit_translated_ins(buf, &mut cur_rip, step)?;
+                        for idx in 0..insns.len() {
+                            let step = insns.get(idx).expect("trampoline instruction index");
+                            if is_unsupported(step, cpu) {
+                                if let Some(in_place) = try_in_place_avx1(step) {
+                                    emit_relocated_ins(buf, &mut cur_rip, &in_place, 0)?;
+                                } else {
+                                    emit_translated_ins(buf, &mut cur_rip, step)?;
+                                }
                             } else {
                                 let widened = widen_branch_for_trampoline(step)?;
                                 emit_relocated_ins(buf, &mut cur_rip, &widened, 0)?;
@@ -593,9 +778,12 @@ pub(crate) unsafe fn rewrite_sections(
                             "trampoline out of rel32 range: patch={patch_va:#x} tramp={tramp_va:#x}"
                         )
                     })?;
-                    let mut bytes = vec![0x90u8; patch_len];
-                    bytes[0] = 0xE9;
-                    bytes[1..5].copy_from_slice(&rel32.to_le_bytes());
+                    let mut bytes = SmallBytes::nops(patch_len);
+                    {
+                        let bytes = bytes.as_mut_slice();
+                        bytes[0] = 0xE9;
+                        bytes[1..5].copy_from_slice(&rel32.to_le_bytes());
+                    }
                     patches.push(Patch::Bytes {
                         va: patch_va,
                         bytes,
@@ -626,7 +814,8 @@ pub(crate) unsafe fn rewrite_sections(
             patch_code(sec_va, sec_len, |sec_bytes| {
                 for Patch::Bytes { va, bytes } in patches {
                     let off = (va as usize) - sec_va;
-                    sec_bytes[off..off + bytes.len()].copy_from_slice(&bytes);
+                    let bytes = bytes.as_slice();
+                    sec_bytes[off..off + bytes.len()].copy_from_slice(bytes);
                 }
                 Ok(())
             })?;
@@ -650,8 +839,8 @@ pub(crate) unsafe fn rewrite_sections(
     Ok(stats)
 }
 
-unsafe fn collect_pe_code_targets(base: usize, info: &ImageInfo) -> HashSet<u64> {
-    let mut targets = HashSet::new();
+unsafe fn collect_pe_code_targets(base: usize, info: &ImageInfo) -> FastSet<u64> {
+    let mut targets = FastSet::default();
     let code_ranges: Vec<(u64, u64)> = info
         .sections
         .iter()
@@ -686,6 +875,7 @@ unsafe fn collect_pe_code_targets(base: usize, info: &ImageInfo) -> HashSet<u64>
         // .pdata exception directory entries: both begin and end mark function boundaries.
         let (pdata_rva, pdata_size) = dir(3);
         if pdata_rva != 0 && pdata_size >= 12 {
+            targets.reserve((pdata_size / 12).saturating_mul(2));
             for i in 0..(pdata_size / 12) {
                 let b = u32_at(pdata_rva + i * 12);
                 let e = u32_at(pdata_rva + i * 12 + 4);
@@ -742,6 +932,7 @@ struct SlabPool {
     base: usize,
     image_span: usize,
     slabs: Vec<(CodeSlab, usize)>,
+    scratch: Vec<u8>,
 }
 
 impl SlabPool {
@@ -751,6 +942,7 @@ impl SlabPool {
             base,
             image_span,
             slabs: vec![(first, 0)],
+            scratch: Vec::with_capacity(256),
         })
     }
 
@@ -761,18 +953,17 @@ impl SlabPool {
             let next = CodeSlab::alloc_near(self.base, self.image_span, SLAB_CAP)?;
             self.slabs.push((next, 0));
         }
+        let start_rip = (self.slabs.last().expect("non-empty slab pool").0.base_addr()
+            + self.slabs.last().expect("non-empty slab pool").1) as u64;
+        self.scratch.clear();
+        build(&mut self.scratch, start_rip)?;
         let (slab, used) = self.slabs.last_mut().expect("non-empty slab pool");
-        let start_rip = (slab.base_addr() + *used) as u64;
-        let mut buf = Vec::with_capacity(96);
-        build(&mut buf, start_rip)?;
-        if *used + buf.len() > slab.cap() {
-            bail!(
-                "trampoline exceeded reserved slab window ({} bytes)",
-                buf.len()
-            );
+        let len = self.scratch.len();
+        if *used + len > slab.cap() {
+            bail!("trampoline exceeded reserved slab window ({len} bytes)");
         }
-        slab.as_mut_slice()[*used..*used + buf.len()].copy_from_slice(&buf);
-        *used += buf.len();
+        slab.as_mut_slice()[*used..*used + len].copy_from_slice(&self.scratch);
+        *used += len;
         Ok(start_rip)
     }
 
@@ -905,9 +1096,9 @@ fn coalesce_trampoline_tail(
     insns: &[Instruction],
     start_end_idx: usize,
     consumed: &mut [bool],
-    branch_targets: &HashSet<u64>,
+    branch_targets: &FastSet<u64>,
     cpu: &CpuSupport,
-    chain: &mut Vec<Instruction>,
+    chain: &mut SmallInsns,
     total_unsup: &mut usize,
 ) -> usize {
     // Conservative mode: don't merge unrelated instructions into a single relocated block.
@@ -981,15 +1172,65 @@ fn can_fuse_backward_neighbor(ins: &Instruction, cpu: &CpuSupport) -> bool {
     !is_unsupported(ins, cpu)
 }
 
-fn encode_fits(ins: &Instruction, ip: u64, max_len: usize) -> Option<Vec<u8>> {
-    let mut enc = Encoder::new(64);
-    let len = enc.encode(ins, ip).ok()?;
-    if len > max_len {
-        return None;
-    }
-    let mut out = enc.take_buffer();
-    out.resize(max_len, 0x90);
-    Some(out)
+fn take_encoder() -> Encoder {
+    ENCODERS
+        .with(|pool| pool.borrow_mut().pop())
+        .unwrap_or_else(|| Encoder::try_with_capacity(64, 64).expect("valid encoder bitness"))
+}
+
+thread_local! {
+    static ENCODERS: RefCell<Vec<Encoder>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Encodes one instruction into `out` with a pooled encoder. iced-x86's encoder
+/// owns a growable Vec; reusing it avoids one heap allocation per emitted
+/// instruction.
+fn encode_pooled(ins: &Instruction, rip: u64, out: &mut Vec<u8>) -> Result<usize, iced_x86::IcedError> {
+    let mut enc = take_encoder();
+    let result = enc.encode(ins, rip);
+    let mut bytes = enc.take_buffer();
+    let outcome = match result {
+        Ok(len) => {
+            out.extend_from_slice(&bytes[..len]);
+            Ok(len)
+        }
+        Err(err) => Err(err),
+    };
+    bytes.clear();
+    enc.set_buffer(bytes);
+    ENCODERS.with(|pool| pool.borrow_mut().push(enc));
+    outcome
+}
+
+fn encode_len_pooled(ins: &Instruction, rip: u64) -> Result<usize, iced_x86::IcedError> {
+    let mut enc = take_encoder();
+    let result = enc.encode(ins, rip);
+    let mut bytes = enc.take_buffer();
+    bytes.clear();
+    enc.set_buffer(bytes);
+    ENCODERS.with(|pool| pool.borrow_mut().push(enc));
+    result
+}
+
+fn encode_fits(ins: &Instruction, ip: u64, max_len: usize) -> Option<SmallBytes> {
+    let mut enc = take_encoder();
+    let result = enc.encode(ins, ip);
+    let mut bytes = enc.take_buffer();
+    let outcome = match result {
+        Ok(len) if len <= max_len && max_len <= 16 => {
+            let mut buf = [0x90u8; 16];
+            buf[..len].copy_from_slice(&bytes[..len]);
+            Some(SmallBytes::Inline {
+                buf,
+                len: max_len as u8,
+            })
+        }
+        _ => None,
+    };
+    bytes.clear();
+    enc.set_buffer(bytes);
+    ENCODERS.with(|pool| pool.borrow_mut().push(enc));
+    outcome
 }
 
 /// Maps AVX2 instructions that have an exact 1:1 AVX1 equivalent (same bit-for-bit
@@ -1056,10 +1297,34 @@ fn try_in_place_avx1(ins: &Instruction) -> Option<Instruction> {
                 Code::VEX_Vblendps_xmm_xmm_xmmm128_imm8
             }
         }
-        Mnemonic::Vpxor if ins.op0_register().is_ymm() => Code::VEX_Vxorps_ymm_ymm_ymmm256,
-        Mnemonic::Vpor if ins.op0_register().is_ymm() => Code::VEX_Vorps_ymm_ymm_ymmm256,
-        Mnemonic::Vpand if ins.op0_register().is_ymm() => Code::VEX_Vandps_ymm_ymm_ymmm256,
-        Mnemonic::Vpandn if ins.op0_register().is_ymm() => Code::VEX_Vandnps_ymm_ymm_ymmm256,
+        Mnemonic::Vpxor => {
+            if ins.op0_register().is_ymm() {
+                Code::VEX_Vxorps_ymm_ymm_ymmm256
+            } else {
+                Code::VEX_Vxorps_xmm_xmm_xmmm128
+            }
+        }
+        Mnemonic::Vpor => {
+            if ins.op0_register().is_ymm() {
+                Code::VEX_Vorps_ymm_ymm_ymmm256
+            } else {
+                Code::VEX_Vorps_xmm_xmm_xmmm128
+            }
+        }
+        Mnemonic::Vpand => {
+            if ins.op0_register().is_ymm() {
+                Code::VEX_Vandps_ymm_ymm_ymmm256
+            } else {
+                Code::VEX_Vandps_xmm_xmm_xmmm128
+            }
+        }
+        Mnemonic::Vpandn => {
+            if ins.op0_register().is_ymm() {
+                Code::VEX_Vandnps_ymm_ymm_ymmm256
+            } else {
+                Code::VEX_Vandnps_xmm_xmm_xmmm128
+            }
+        }
         _ => return None,
     };
 
@@ -1617,8 +1882,8 @@ fn find_cc_cave(
     sec_va: u64,
     sec_bytes: &[u8],
     patch_va: u64,
-    branch_targets: &HashSet<u64>,
-    claimed_caves: &mut HashSet<u64>,
+    branch_targets: &FastSet<u64>,
+    claimed_caves: &mut FastSet<u64>,
 ) -> Option<u64> {
     if sec_bytes.len() < 6 {
         return None;
@@ -1659,13 +1924,8 @@ fn find_cc_cave(
 
 /// Encodes one instruction without interpreting synthetic RIP-relative operands.
 fn encode_raw_into(buf: &mut Vec<u8>, cur_rip: &mut u64, ins: &Instruction) -> Result<()> {
-    let mut enc = Encoder::new(64);
-    let len = enc
-        .encode(ins, *cur_rip)
+    let len = encode_pooled(ins, *cur_rip, buf)
         .map_err(|e| anyhow::anyhow!("encode {:?} at {cur_rip:#x}: {e:?}", ins.code()))?;
-    let bytes = enc.take_buffer();
-    debug_assert_eq!(len, bytes.len());
-    buf.extend_from_slice(&bytes);
     *cur_rip += len as u64;
     Ok(())
 }
@@ -1678,6 +1938,13 @@ fn encode_raw_into(buf: &mut Vec<u8>, cur_rip: &mut u64, ins: &Instruction) -> R
 /// If the target is outside rel32 reach, materialize it in a preserved GPR;
 /// this is required for translated AVX2/FMA instructions as well as relocated
 /// original instructions.
+#[inline]
+fn rip_target_reachable(target: u64, cur_rip: u64, margin: i64) -> bool {
+    let reach = i64::from(i32::MAX) - margin;
+    let delta = target as i128 - cur_rip as i128;
+    delta >= -i128::from(reach) && delta <= i128::from(reach)
+}
+
 fn encode_into(buf: &mut Vec<u8>, cur_rip: &mut u64, ins: &Instruction) -> Result<()> {
     if ins.is_ip_rel_memory_operand() {
         // iced-x86 stores the absolute target address in the displacement
@@ -1685,6 +1952,13 @@ fn encode_into(buf: &mut Vec<u8>, cur_rip: &mut u64, ins: &Instruction) -> Resul
         // The original instruction IP is not needed to recover this target.
         // Handle every RIP-relative instruction here, regardless of IP value.
         let target = ins.ip_rel_memory_address();
+
+        // Fast path: if the target is certainly within rel32 range even after
+        // the longest possible x86 instruction, encode it directly. This avoids
+        // a second probe encoding for almost every RIP-relative instruction.
+        if rip_target_reachable(target, *cur_rip, 16) {
+            return encode_raw_into(buf, cur_rip, ins);
+        }
 
         // Probe instruction length with a reachable target, never with the
         // original far displacement. RIP-relative memory always uses disp32.
@@ -1694,13 +1968,9 @@ fn encode_into(buf: &mut Vec<u8>, cur_rip: &mut u64, ins: &Instruction) -> Resul
             .context("RIP-relative probe target overflow")?;
         probe_ins.set_memory_displacement64(probe_target);
         probe_ins.set_memory_displ_size(4);
-        let mut probe = Encoder::new(64);
-        let probe_len = probe
-            .encode(&probe_ins, *cur_rip)
-            .map_err(|e| anyhow::anyhow!(
-                "probe RIP-relative {:?} at {cur_rip:#x}: {e:?}",
-                ins.code()
-            ))?;
+        let probe_len = encode_len_pooled(&probe_ins, *cur_rip).map_err(|e| {
+            anyhow::anyhow!("probe RIP-relative {:?} at {cur_rip:#x}: {e:?}", ins.code())
+        })?;
         let next_ip = cur_rip
             .checked_add(probe_len as u64)
             .context("RIP-relative next IP overflow")?;
@@ -2705,6 +2975,37 @@ fn emit_bmi_zcnt(buf: &mut Vec<u8>, cur_rip: &mut u64, ins: &Instruction) -> Res
 
         Mnemonic::Andn => {
             let src1 = ins.op1_register();
+            let dst_s = gpr_sized(dst, is_64);
+            let src1_s = gpr_sized(src1, is_64);
+            // Register source2 with a different destination needs no scratch
+            // register and no stack traffic: dst = ~src1 & src2.
+            if ins.op2_kind() == OpKind::Register
+                && dst.full_register() != ins.op2_register().full_register()
+            {
+                if dst.full_register() != src1.full_register() {
+                    emit!(
+                        buf,
+                        cur_rip,
+                        if is_64 { Code::Mov_r64_rm64 } else { Code::Mov_r32_rm32 },
+                        dst_s,
+                        src1_s
+                    );
+                }
+                emit!(
+                    buf,
+                    cur_rip,
+                    if is_64 { Code::Not_rm64 } else { Code::Not_rm32 },
+                    dst_s
+                );
+                emit!(
+                    buf,
+                    cur_rip,
+                    if is_64 { Code::And_r64_rm64 } else { Code::And_r32_rm32 },
+                    dst_s,
+                    gpr_sized(ins.op2_register(), is_64)
+                );
+                return Ok(());
+            }
             let forbidden = ins_forbidden_regs(ins);
             let tmp = pick_gpr(&forbidden);
             emit!(buf, cur_rip, Code::Push_r64, tmp);
@@ -2713,20 +3014,20 @@ fn emit_bmi_zcnt(buf: &mut Vec<u8>, cur_rip: &mut u64, ins: &Instruction) -> Res
                 buf,
                 cur_rip,
                 if is_64 { Code::Mov_r64_rm64 } else { Code::Mov_r32_rm32 },
-                gpr_sized(dst, is_64),
-                gpr_sized(src1, is_64)
+                dst_s,
+                src1_s
             );
             emit!(
                 buf,
                 cur_rip,
                 if is_64 { Code::Not_rm64 } else { Code::Not_rm32 },
-                gpr_sized(dst, is_64)
+                dst_s
             );
             emit!(
                 buf,
                 cur_rip,
                 if is_64 { Code::And_r64_rm64 } else { Code::And_r32_rm32 },
-                gpr_sized(dst, is_64),
+                dst_s,
                 gpr_sized(tmp, is_64)
             );
             emit!(buf, cur_rip, Code::Pop_r64, tmp);
@@ -3587,9 +3888,13 @@ fn emit_split_binary(
 
     // RIP-relative AVX2 memory operands may be out of rel32 reach from
     // the translator's far-away trampoline. Materialize the original target
-    // in a preserved scratch GPR and use base+offset for the two 128-bit lanes.
-    let rip_mem_base = if op2_mem && ins.is_ip_rel_memory_operand() {
-        let mut gpr_forbidden = ins_forbidden_regs(ins);
+    // in a preserved scratch GPR only when it is actually far away; near
+    // targets use direct [rip+disp32] in both lanes with no extra traffic.
+    let rip_mem_base = if op2_mem
+        && ins.is_ip_rel_memory_operand()
+        && !rip_target_reachable(ins.ip_rel_memory_address(), *cur_rip, 256)
+    {
+        let gpr_forbidden = ins_forbidden_regs(ins);
         let scratch = pick_gpr(&gpr_forbidden);
         emit!(buf, cur_rip, Code::Push_r64, scratch);
         emit!(buf, cur_rip, Code::Mov_r64_imm64, scratch, ins.ip_rel_memory_address());
@@ -3827,7 +4132,7 @@ mod tests {
                 "jit_test",
                 page as usize,
                 4096,
-                HashSet::new(),
+                FastSet::default(),
                 &[(page as usize, code.len())],
                 &IVY_CPU,
             )
@@ -3983,7 +4288,7 @@ mod tests {
 
             let encoded = encode_fits(&lowered, original.ip(), original.len())
                 .expect("same-length AVX1 encoding");
-            let mut check = Decoder::with_ip(64, &encoded, original.ip(), DecoderOptions::NONE);
+            let mut check = Decoder::with_ip(64, encoded.as_slice(), original.ip(), DecoderOptions::NONE);
             let decoded = check.decode();
             assert!(!decoded.is_invalid());
             assert_eq!(decoded.mnemonic(), expected);
@@ -4502,7 +4807,7 @@ mod tests {
             let path = std::path::Path::new(&dir).join(name);
             let data = std::fs::read(&path).expect("read image");
             let info = ImageInfo::parse(&data).expect("parse pe");
-            let mut branch_targets: HashSet<u64> = HashSet::new();
+            let mut branch_targets: FastSet<u64> = FastSet::default();
             let mut exec_secs_data: Vec<(u64, &[u8], Vec<Instruction>)> = Vec::new();
             let fake_base: u64 = 0x1_4000_0000;
 
@@ -4546,13 +4851,13 @@ mod tests {
 
             enum TestItem {
                 InPlace { va: u64 },
-                Trampoline { return_va: u64, insns: Vec<Instruction> },
+                Trampoline { return_va: u64, insns: SmallInsns },
                 ShortIsland { ins: Instruction, return_va: u64 },
             }
 
             for (sec_va, sec_slice, insns) in &exec_secs_data {
                 let mut consumed = vec![false; insns.len()];
-                let mut claimed_caves: HashSet<u64> = HashSet::new();
+                let mut claimed_caves: FastSet<u64> = FastSet::default();
                 let mut items: Vec<TestItem> = Vec::new();
                 let mut i = 0;
                 while i < insns.len() {
@@ -4575,7 +4880,7 @@ mod tests {
                     if let Some(rep) = try_in_place_avx1(ins)
                         && let Some(bytes) = encode_fits(&rep, ins.ip(), ins.len())
                     {
-                        let mut redec = Decoder::with_ip(64, &bytes, ins.ip(), DecoderOptions::NONE);
+                        let mut redec = Decoder::with_ip(64, bytes.as_slice(), ins.ip(), DecoderOptions::NONE);
                         let check = redec.decode();
                         assert!(!check.is_invalid() && !is_unsupported(&check, &IVY_CPU), "bad in_place {:?} -> {:?}", ins.mnemonic(), check.mnemonic());
                         consumed[i] = true;
@@ -4586,7 +4891,7 @@ mod tests {
                     }
                     if ins.len() >= 5 && can_translate(ins) {
                         consumed[i] = true;
-                        let mut chain = vec![*ins];
+                        let mut chain = SmallInsns::one(*ins);
                         let end_idx = coalesce_trampoline_tail(
                             insns,
                             i,
@@ -4621,7 +4926,7 @@ mod tests {
                         };
                         consumed[i] = true;
                         consumed[i + 1] = true;
-                        let mut pair = vec![*ins, p2];
+                        let mut pair = SmallInsns::two(*ins, p2);
                         let end_idx = if next_ins.flow_control() == FlowControl::Next {
                             coalesce_trampoline_tail(
                                 insns,
@@ -4658,7 +4963,7 @@ mod tests {
                             fused_bwd += 1;
                             items.push(TestItem::Trampoline {
                                 return_va: ins.next_ip(),
-                                insns: vec![*prev_ins, *ins],
+                                insns: SmallInsns::two(*prev_ins, *ins),
                             });
                             i += 1;
                             continue;
@@ -4686,11 +4991,11 @@ mod tests {
                             && matches!(items.last(), Some(TestItem::InPlace { va }) if *va == prev_ins.ip())
                         {
                             let absorbed = if let Some(rep) = try_in_place_avx1(prev_ins) {
-                                Some(vec![rep, *ins])
+                                Some(SmallInsns::two(rep, *ins))
                             } else if matches!(prev_ins.mnemonic(), Mnemonic::Clwb | Mnemonic::Monitorx) {
-                                Some(vec![*ins])
+                                Some(SmallInsns::one(*ins))
                             } else if prev_ins.mnemonic() == Mnemonic::Mwaitx {
-                                Some(vec![Instruction::with(Code::Pause), *ins])
+                                Some(SmallInsns::two(Instruction::with(Code::Pause), *ins))
                             } else {
                                 None
                             };
@@ -4746,13 +5051,14 @@ mod tests {
                     let (pair, return_va) = match item {
                         TestItem::InPlace { .. } => continue,
                         TestItem::Trampoline { return_va, insns } => (insns, return_va),
-                        TestItem::ShortIsland { ins, return_va } => (vec![ins], return_va),
+                        TestItem::ShortIsland { ins, return_va } => (SmallInsns::one(ins), return_va),
                     };
                     let start_rip = cur_slab_rip;
                     let mut buf = Vec::with_capacity(96);
                     let mut cur = start_rip;
                     let mut ends_control_flow = false;
-                    for (idx, step) in pair.iter().enumerate() {
+                    for idx in 0..pair.len() {
+                        let step = pair.get(idx).expect("test trampoline instruction index");
                         if is_unsupported(step, &IVY_CPU) {
                             if let Some(rep) = try_in_place_avx1(step) {
                                 emit_relocated_ins(&mut buf, &mut cur, &rep, 0).expect("emit in_place in tramp");

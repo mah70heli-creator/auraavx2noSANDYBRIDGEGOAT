@@ -95,9 +95,11 @@ pub fn host_support() -> CpuSupport {
 /// # Safety
 /// `image` is mapped and no title thread inside `image` is running yet.
 pub unsafe fn install_image(name: &str, image: &LoadedImage) -> Result<()> {
-    cpu_audit::audit_image(name, image);
     let cpu = host_support();
     if cpu.all_supported() {
+        // The audit decodes the full image too; only run it when no rewrite
+        // pass will decode the image anyway.
+        cpu_audit::audit_image(name, image);
         return Ok(());
     }
     // SAFETY: caller guarantees mapped image before any thread runs inside it.
